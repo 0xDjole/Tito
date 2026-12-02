@@ -10,7 +10,9 @@ A database layer on TiKV with indexing, transactions, and a built-in partitioned
   them, or a `Vec` of any number, every key in one TiKV batch read and then each index page, and answers in the order
   asked
 - **One kind of index**: `indexes()` returns the record's `TitoIndex { name, fields, value, unique }` entries, which
-  hold the whole record (`Full`), nothing (`KeysOnly`) or named fields (`Part`)
+  hold the whole record (`Full`), nothing (`KeysOnly`; a unique one holds the record id) or named fields (`Part`)
+- **Projected reads**: a model kept as a TiDB row reads chosen fields through TiKV's coprocessor, so only those fields
+  cross from TiKV
 - **Guards**: a read for share or for update in a writing transaction conflicts with any save of its record; a plain
   read guards nothing
 - **Transactions**: TiKV optimistic transactions, retried on conflicts
@@ -43,6 +45,13 @@ again. Once the lock's lifetime has run out by PD's clock (its TTL counted from 
 client's own code applies), Tito rolls that transaction back with the client's lock cleanup on exactly that key, and
 the next attempt passes. Until then the transaction may still be writing its primary, so its locks stay. A lock lives
 at least 3 seconds, so Tito looks a lock up only once its transaction is that old.
+
+The client has no coprocessor request. For [projected reads](#row-storage-and-projected-reads) Tito sends TiKV's
+`Coprocessor` call itself over gRPC (`tonic` and `prost`, the versions the client uses): it asks PD for the leader
+member, the region of a key and the address of a store, caches regions and store channels, and asks PD again when TiKV
+answers that a region moved, split or has another leader. PD and TiKV keep a region's bounds as encoded keys, so Tito
+encodes a key the way the client does before it looks up the key's region. A lock a projected read meets goes to the client's lock
+resolution, and a lock whose primary was never written is rolled back once its lifetime ends, as above.
 
 PD can't give timestamps for a moment while it changes leader, and the client gives up after ten quick tries. Tito
 asks again for a transaction's start timestamp for up to 10 seconds, waiting longer between tries. A commit whose
@@ -126,8 +135,8 @@ takes options.
   per element. Two entries of one record that make the same key are written once.
 - `fields` are values the model hands over, `TitoIndexField::Text(…)` or `TitoIndexField::Number(i64)`, never field
   names, so a renamed field is a compile error. No index lists the id: Tito adds it.
-- Every index has at least one field, a `Text` value is never empty, a `unique` index holds `Full` entries, a `Part`
-  index names at least one path, and an index name is non-empty and holds neither `:` nor `\`. A write that breaks a
+- Every index has at least one field, a `Text` value is never empty, a `unique` index holds `Full` or `KeysOnly`
+  entries, a `Part` index names at least one path, and an index name is non-empty and holds neither `:` nor `\`. A write that breaks a
   rule fails with `TitoError::IndexError` before it writes anything.
 - Index names are global: keys carry no table, so two models never share a name.
 
@@ -147,7 +156,8 @@ fence:{table}:{id}:exclusive                    the exclusive fence key
   order is signed integer order across negatives, zero and both extremes. Hand-built range endpoints use these two
   exported encoders.
 - A `Full` entry holds the record's bytes, the same as its row; such a record must serialize to a JSON object. A
-  `KeysOnly` entry holds nothing. A `Part(&[…])` entry holds `[id, {…}]`: each named path copied with its parents
+  `KeysOnly` entry holds nothing, except that a unique one holds the record id as a JSON string, since its key ends
+  before the id. A `Part(&[…])` entry holds `[id, {…}]`: each named path copied with its parents
   (`"contact.email"` gives `{"contact":{"email":…}}`), a path through a list copying that field of each element, and a
   missing field left out.
 
@@ -180,7 +190,16 @@ A read is a note, `Read<T>`, that the model makes and `tx.batch_get` fetches. Ma
 | `read_many(ids, guard)` | the records found, in the order asked; missing ids are left out |
 | `read_unique(index, values, guard)` | the record holding that unique value, read from its entry's copy; `NotFound` when none does |
 | `read_unique_maybe(index, values, guard)` | `Option<T>` |
+| `read_unique_id(index, values, guard)` | the id of the record holding that unique value, read from a unique `KeysOnly` entry, so only the id crosses from TiKV; `NotFound` when none does |
+| `read_unique_id_maybe(index, values, guard)` | `Option<String>` |
 | `query_by_index(…).read()`, `.read_part::<P>()`, `.read_ids()` | a page of an index ([Index queries](#index-queries)) |
+
+`read_fields`, `read_fields_maybe` and `read_many_fields` read chosen fields of a model kept as a row
+([Row storage and projected reads](#row-storage-and-projected-reads)).
+
+Each kind of unique entry has its own read: `read_unique` of a `KeysOnly` entry and `read_unique_id` of a `Full`
+entry fail with `TitoError::IndexError` naming the key. A guard on `read_unique_id` guards the record it names, as a
+projected read does; the id alone is no read of the record for an edit.
 
 `Read::map` converts an answer, for a repository that turns its stored type into its domain type; a conversion that
 fails is corrupt storage and returns `TitoError::DeserializationFailed`.
@@ -199,6 +218,53 @@ batch: its `requests` add its own notes, and its `answer` reads them and may mak
 Tito checks what it decodes: a record's id equals the id asked, or the id in its key, and a copy agrees with its key,
 which means the record it holds makes that exact entry under its own declarations. A failure is
 `TitoError::DeserializationFailed` or `TitoError::IndexError` naming the key; nothing is skipped.
+
+## Row storage and projected reads
+
+```rust
+impl TitoModelTrait for Network {
+    fn storage() -> TitoStorage {
+        TitoStorage::Row { table_id: 1 }
+    }
+}
+
+#[derive(Deserialize)]
+struct NetworkBasics {
+    id: String,
+    name: String,
+    status: NetworkStatus,
+}
+
+let basics = tx
+    .batch_get(networks.read_fields::<NetworkBasics>(&id, &["id", "name", "status"], Guard::None))
+    .await?;
+```
+
+`storage()` defaults to `TitoStorage::Json`: the record's JSON bytes under `table:{table}:{id}`. A model whose
+`storage()` returns `TitoStorage::Row { table_id }` keeps each record as one TiDB row: the key is TiDB's row key of
+that table id with the record's id as its handle (`t{table_id}_r{id}`, both in TiDB's key encoding), and the value is
+a row of two columns, the id and the record in TiDB's binary JSON. The application gives each such model a table id
+of its own. Full reads, writes, index entries, index pages, scans and cursors work the same for both; a full read
+decodes and checks the whole row.
+
+| Note | Answer |
+| --- | --- |
+| `read_fields::<P>(id, fields, guard)` | `P` built from the named fields; `TitoError::NotFound` when the record is missing |
+| `read_fields_maybe::<P>(id, fields, guard)` | `Option<P>` |
+| `read_many_fields::<P>(ids, fields, guard)` | a `P` for each record found, in the order asked; missing ids are left out |
+
+A field is a dotted path of names (`status`, `identity.policy`). Tito sends TiKV a coprocessor request per region: a
+scan of the asked rows and one `json_extract` per field, so only those fields cross from TiKV. The fields build one
+JSON object (`identity.policy` lands under `identity`), which deserializes into `P`. A record that lacks a selected
+field fails the read with `TitoError::DeserializationFailed` naming the record and the field, and so does a field `P`
+can't read; a JSON `null` is a value. Fields that repeat or overlap (`identity` and `identity.policy`), an empty list
+and a model kept as JSON are refused with `TitoError::InvalidInput`.
+
+A projected read sits in a batch with other notes and reads the transaction's snapshot. A record this transaction
+created, updated or removed is answered from its own writes, and a record it found missing stays missing. A lock is
+resolved as for any read. The read takes the guard it names, but it is not a full read: it leaves nothing in the
+transaction's memory, so an `update` or `remove` of that record still needs a full read in the same transaction, and
+only a full record is ever saved.
 
 ## Writes
 
@@ -244,7 +310,7 @@ db.transaction(|tx| {
   the record since the read is caught by the commit conflict. A record this transaction did not read or write is
   refused (`TitoError::UpdateFailed` or `TitoError::DeleteFailed`, "Record '{key}' was not read in this
   transaction"). A record counts as read when a note or an index page returned it whole (by id, by a unique value, a
-  `Full` page); a `Part` or id page doesn't count. A create or an update in the same transaction is its latest state,
+  `Full` page); a `Part` or id page, a projected read and `read_unique_id` don't count. A create or an update in the same transaction is its latest state,
   and a remove forgets it.
 - Each of the three deletes the record's 17 fence keys ([Guards](#guards)).
 - Tito keeps no reverse index, no record versions and no timestamps: a record is stored as it is handed over.
@@ -286,7 +352,7 @@ let page = users
   it, and a cursor outside the query's range is refused.
 - `execute` reads whole records, from `Full` entries only; `execute_part::<P>` reads `Part` entries into `P`, a strict
   struct with no defaults and `deny_unknown_fields`, so a field renamed on the record but not in the list fails
-  loudly; `execute_ids` reads the ids from all three. Anything else fails with `TitoError::IndexError` naming the key.
+  loudly; `execute_ids` reads the ids from every kind of entry. Anything else fails with `TitoError::IndexError` naming the key.
 - `execute*(None)` runs in a transaction of its own and `execute*(Some(&tx))` in the caller's. Inside a batch the same
   pages are notes: `read`, `read_part::<P>` and `read_ids`.
 - Order, limits, cursors and has-more come from the keys. Index pages add no guard.
@@ -596,8 +662,9 @@ that prefix as milliseconds.
 
 Run the complete verification command from this repository with the PD and TiKV v7.1.6 binaries of
 this machine. It starts its own PD and TiKV as plain processes on loopback ports it reserves, with
-their data in a temporary folder, supplies `TITO_NATIVE_PD_URI` as the PD's loopback `host:port`
-and `TITO_NATIVE_RUN_ID` as its `run-` identity, and stops them and removes the folder when it ends;
+their data in a temporary folder, supplies `TITO_NATIVE_PD_URI` as the PD's loopback `host:port`,
+`TITO_NATIVE_RUN_ID` as its `run-` identity and `TITO_NATIVE_WIRE_URI` as the counter of the bytes between the tests
+and TiKV, and stops them and removes the folder when it ends;
 the tests refuse undeclared infrastructure. It needs no Docker and downloads nothing.
 
 ```sh
@@ -621,6 +688,11 @@ Application-level primary-commit response loss, provider effects, backup and res
 application's complete-suite responsibility against the exact released Tito version.
 
 ## Release notes
+
+0.20.0 adds row storage and projected reads: `TitoModelTrait::storage()`, `TitoStorage`, `read_fields`,
+`read_fields_maybe` and `read_many_fields`. A unique index may hold `KeysOnly` entries, which keep the record id,
+and `read_unique_id` and `read_unique_id_maybe` read it. Cursors of `scan_records` and index pages carry the key's
+bytes, so a cursor made by 0.19 is refused. It depends on `prost` 0.12 and `tonic` 0.10 for the coprocessor request.
 
 0.19.0 depends on `tikv-client` 0.4.0 from crates.io. It replaces the read and
 write surface: notes and `tx.batch_get` replace `get`, `get_for_share`, `get_for_update`, `get_many*`, `find*`,

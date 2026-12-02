@@ -1,15 +1,19 @@
+use crate::backend::coprocessor::{Coprocessor, Projected};
 use crate::error::TitoError;
 use crate::fence::{guard_keys, note_guard, note_write, Guards};
 use crate::index::RememberedEntry;
-use crate::read::{Noted, Request, Rows};
+use crate::read::{FieldsRequest, Guarded, Noted, Request, Rows};
+use crate::row::{document_field, row_document, row_key};
 use crate::types::{
     validate_delete_range, DBUuid, Guard, Sealed, TitoEngine, TitoKvPair, TitoTransaction,
     TitoValue,
 };
 use crate::utils::key_after_bytes;
 use async_trait::async_trait;
+use futures::future::{try_join, try_join_all};
 use futures::lock::Mutex;
 use rand::Rng;
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::ops::Range;
@@ -18,7 +22,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tikv_client::transaction::ResolveLocksOptions;
 use tikv_client::{
-    ProtoLockInfo, Snapshot, Timestamp, TimestampExt, Transaction, TransactionClient,
+    Backoff, ProtoLockInfo, Snapshot, Timestamp, TimestampExt, Transaction, TransactionClient,
     TransactionOptions,
 };
 use tokio::time::sleep;
@@ -184,6 +188,7 @@ fn gc_safepoint(mut current: Timestamp, retention: Duration) -> Timestamp {
 pub struct TiKVBackend {
     pub client: Arc<TransactionClient>,
     pub active_transactions: Arc<Mutex<HashMap<String, TiKVTransaction>>>,
+    coprocessor: Arc<Coprocessor>,
 }
 
 struct TransactionRegistration {
@@ -257,6 +262,7 @@ impl TitoEngine for TiKVBackend {
             inner: Arc::new(tokio::sync::Mutex::new(tx)),
             snapshot: Arc::new(tokio::sync::Mutex::new(snapshot)),
             client: self.client.clone(),
+            coprocessor: self.coprocessor.clone(),
             had_retryable_error: Arc::new(AtomicBool::new(false)),
             commit_started: Arc::new(AtomicBool::new(false)),
             wrote: Arc::new(AtomicBool::new(false)),
@@ -531,6 +537,7 @@ pub struct TiKVTransaction {
     pub inner: Arc<tokio::sync::Mutex<Transaction>>,
     snapshot: Arc<tokio::sync::Mutex<Snapshot>>,
     client: Arc<TransactionClient>,
+    coprocessor: Arc<Coprocessor>,
     pub had_retryable_error: Arc<AtomicBool>,
     commit_started: Arc<AtomicBool>,
     wrote: Arc<AtomicBool>,
@@ -754,11 +761,14 @@ impl TiKVTransaction {
         Ok(rows)
     }
 
-    pub(crate) async fn remember(&self, records: Vec<Noted>, guard: Guard) {
+    pub(crate) async fn remember(&self, records: Vec<Noted>, guarded: Vec<Guarded>, guard: Guard) {
         if guard != Guard::None {
             let mut guards = self.guards.lock().await;
             for record in &records {
                 note_guard(&mut guards, &record.table, &record.id, guard);
+            }
+            for owner in &guarded {
+                note_guard(&mut guards, &owner.table, &owner.id, guard);
             }
         }
         let mut memory = self
@@ -841,6 +851,7 @@ impl TiKVTransaction {
         let mut keys = Vec::new();
         let mut seen = HashSet::new();
         let mut scans = Vec::new();
+        let mut projections = Vec::new();
         for request in &requests {
             match request {
                 Request::Keys(wanted) => {
@@ -855,9 +866,16 @@ impl TiKVTransaction {
                         scans.push(scan.clone());
                     }
                 }
+                Request::Fields(fields) => projections.push(fields),
             }
         }
-        let found: HashMap<Vec<u8>, Vec<u8>> = self.read_keys(keys).await?.into_iter().collect();
+        let (found, projected) = try_join(
+            self.read_keys(keys),
+            try_join_all(projections.into_iter().map(|fields| self.project(fields))),
+        )
+        .await?;
+        let found: HashMap<Vec<u8>, Vec<u8>> = found.into_iter().collect();
+        let mut projected = projected.into_iter();
         let mut pages = Vec::with_capacity(scans.len());
         for scan in scans {
             let r#type = if scan.reverse {
@@ -887,9 +905,179 @@ impl TiKVTransaction {
                     Rows::Scan(pages.next().unwrap_or_default())
                 }
                 Request::Scan(_) => Rows::Scan(Vec::new()),
+                Request::Fields(_) => Rows::Fields(projected.next().unwrap_or_default()),
             });
         }
         Ok(rows)
+    }
+
+    async fn project(
+        &self,
+        fields: &FieldsRequest,
+    ) -> Result<Vec<Option<Vec<Option<Value>>>>, TitoError> {
+        let keys = fields
+            .ids
+            .iter()
+            .map(|id| row_key(fields.table_id, id))
+            .collect::<Vec<_>>();
+        let (written, missing) = {
+            let written = self
+                .written
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let missing = self
+                .missing
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (
+                keys.iter()
+                    .filter(|key| written.contains(*key))
+                    .cloned()
+                    .collect::<HashSet<_>>(),
+                keys.iter()
+                    .filter(|key| missing.contains(*key))
+                    .cloned()
+                    .collect::<HashSet<_>>(),
+            )
+        };
+        let local: HashMap<Vec<u8>, Vec<u8>> = match written.is_empty() {
+            true => HashMap::new(),
+            false => self
+                .inner
+                .lock()
+                .await
+                .batch_get(written.iter().cloned().collect::<Vec<_>>())
+                .await
+                .map_err(|error| {
+                    classify_tikv_error(
+                        error,
+                        "Projected read of written records failed",
+                        &self.had_retryable_error,
+                    )
+                })?
+                .map(|kv| (kv.0.into(), kv.1))
+                .collect(),
+        };
+        let mut asked = Vec::new();
+        let mut asked_ids = HashSet::new();
+        for (id, key) in fields.ids.iter().zip(&keys) {
+            if !written.contains(key) && !missing.contains(key) && asked_ids.insert(id.clone()) {
+                asked.push(key.clone());
+            }
+        }
+        let remote = match asked.is_empty() {
+            true => HashMap::new(),
+            false => {
+                self.project_remote(fields.table_id, asked, &fields.paths, &asked_ids)
+                    .await?
+            }
+        };
+        let mut absent = Vec::new();
+        let mut answers = Vec::with_capacity(keys.len());
+        for (id, key) in fields.ids.iter().zip(keys) {
+            if written.contains(&key) {
+                answers.push(match local.get(&key) {
+                    Some(row) => {
+                        let document = row_document(row)?;
+                        Some(
+                            fields
+                                .paths
+                                .iter()
+                                .map(|path| document_field(&document, path))
+                                .collect(),
+                        )
+                    }
+                    None => None,
+                });
+                continue;
+            }
+            if missing.contains(&key) {
+                answers.push(None);
+                continue;
+            }
+            let answer = remote.get(id).cloned();
+            if answer.is_none() {
+                absent.push(key);
+            }
+            answers.push(answer);
+        }
+        self.missing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .extend(absent);
+        Ok(answers)
+    }
+
+    async fn project_remote(
+        &self,
+        table_id: i64,
+        keys: Vec<Vec<u8>>,
+        paths: &[String],
+        ids: &HashSet<String>,
+    ) -> Result<HashMap<String, Vec<Option<Value>>>, TitoError> {
+        let mut attempt = 0;
+        loop {
+            let lock = match self
+                .coprocessor
+                .read(
+                    table_id,
+                    keys.clone(),
+                    paths,
+                    self.start_version,
+                    &self.had_retryable_error,
+                )
+                .await?
+            {
+                Projected::Rows(rows) => {
+                    let mut found = HashMap::with_capacity(rows.len());
+                    for row in rows {
+                        if !ids.contains(&row.id) || found.insert(row.id, row.values).is_some() {
+                            return Err(TitoError::Internal(
+                                "TiKV answered a projected read with a record it was not asked for"
+                                    .to_string(),
+                            ));
+                        }
+                    }
+                    return Ok(found);
+                }
+                Projected::Locked(lock) => lock,
+            };
+            attempt += 1;
+            if attempt >= MAX_READ_LOCK_RESOLUTION_ATTEMPTS {
+                self.had_retryable_error.store(true, Ordering::Relaxed);
+                return Err(TitoError::Retryable(
+                    "A projected read kept meeting a lock".to_string(),
+                ));
+            }
+            let key = lock.key.clone();
+            let resolved = self
+                .client
+                .resolve_locks(
+                    vec![lock],
+                    Timestamp::from_version(self.start_version),
+                    Backoff::no_jitter_backoff(2, 500, 10),
+                )
+                .await;
+            match resolved {
+                Ok(live) if live.is_empty() => {}
+                Ok(_) => sleep(READ_LOCK_RESOLUTION_BACKOFF * attempt).await,
+                Err(error) => {
+                    let owners = missing_lock_owners(&error);
+                    self.clear_expired_locks(owners, &key, &key_after_bytes(&key))
+                        .await;
+                    let pending = AtomicBool::new(false);
+                    let error = classify_tikv_error(
+                        error,
+                        "Projected read lock resolution failed",
+                        &pending,
+                    );
+                    if !error.is_retryable() {
+                        return Err(error);
+                    }
+                    sleep(READ_LOCK_RESOLUTION_BACKOFF * attempt).await;
+                }
+            }
+        }
     }
 
     async fn read_keys(&self, keys: Vec<Vec<u8>>) -> Result<Vec<TitoKvPair>, TitoError> {
@@ -1160,7 +1348,7 @@ impl TiKV {
             endpoints.iter().map(|s| s.as_ref().to_string()).collect();
         let client_config = tikv_client::Config::default()
             .with_grpc_max_decoding_message_size(TIKV_GRPC_MAX_DECODING_MESSAGE_BYTES);
-        let client = TransactionClient::new_with_config(endpoint_strings, client_config)
+        let client = TransactionClient::new_with_config(endpoint_strings.clone(), client_config)
             .await
             .map_err(|e| {
                 TitoError::ConnectionFailed(format!("Failed to connect to TiKV: {}", e))
@@ -1169,6 +1357,7 @@ impl TiKV {
         Ok(TiKVBackend {
             client: Arc::new(client),
             active_transactions: Arc::new(Mutex::new(HashMap::new())),
+            coprocessor: Arc::new(Coprocessor::new(endpoint_strings)),
         })
     }
 }

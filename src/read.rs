@@ -3,6 +3,7 @@ use crate::error::TitoError;
 use crate::index::RememberedEntry;
 use crate::types::{Guard, TitoKvPair};
 use async_trait::async_trait;
+use serde_json::Value;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -15,14 +16,23 @@ pub(crate) struct ScanRequest {
 }
 
 #[derive(Clone)]
+pub(crate) struct FieldsRequest {
+    pub(crate) table_id: i64,
+    pub(crate) ids: Vec<String>,
+    pub(crate) paths: Vec<String>,
+}
+
+#[derive(Clone)]
 pub(crate) enum Request {
     Keys(Vec<Vec<u8>>),
     Scan(ScanRequest),
+    Fields(FieldsRequest),
 }
 
 pub(crate) enum Rows {
     Keys(Vec<Option<Vec<u8>>>),
     Scan(Vec<TitoKvPair>),
+    Fields(Vec<Option<Vec<Option<Value>>>>),
 }
 
 pub(crate) struct Noted {
@@ -32,9 +42,25 @@ pub(crate) struct Noted {
     pub(crate) entries: Vec<RememberedEntry>,
 }
 
+pub(crate) struct Guarded {
+    pub(crate) table: String,
+    pub(crate) id: String,
+}
+
 pub(crate) struct Found<T> {
     pub(crate) value: T,
     pub(crate) records: Vec<Noted>,
+    pub(crate) guarded: Vec<Guarded>,
+}
+
+impl<T> Found<T> {
+    pub(crate) fn records(value: T, records: Vec<Noted>) -> Self {
+        Self {
+            value,
+            records,
+            guarded: Vec::new(),
+        }
+    }
 }
 
 type Answer<T> = Arc<dyn Fn(Rows) -> Result<Found<T>, TitoError> + Send + Sync>;
@@ -84,6 +110,7 @@ impl<T: Send + 'static> Read<T> {
             Ok(Found {
                 value: convert(found.value)?,
                 records: found.records,
+                guarded: found.guarded,
             })
         })
     }
@@ -101,8 +128,8 @@ pub(crate) fn single_row(rows: Rows) -> Result<Option<Vec<u8>>, TitoError> {
 pub(crate) fn key_rows(rows: Rows) -> Result<Vec<Option<Vec<u8>>>, TitoError> {
     match rows {
         Rows::Keys(values) => Ok(values),
-        Rows::Scan(_) => Err(TitoError::Internal(
-            "A read by key was answered with the rows of a scan".to_string(),
+        Rows::Scan(_) | Rows::Fields(_) => Err(TitoError::Internal(
+            "A read by key was answered with the rows of another request".to_string(),
         )),
     }
 }
@@ -110,8 +137,17 @@ pub(crate) fn key_rows(rows: Rows) -> Result<Vec<Option<Vec<u8>>>, TitoError> {
 pub(crate) fn scan_rows(rows: Rows) -> Result<Vec<TitoKvPair>, TitoError> {
     match rows {
         Rows::Scan(pairs) => Ok(pairs),
-        Rows::Keys(_) => Err(TitoError::Internal(
-            "A scan was answered with the rows of a read by key".to_string(),
+        Rows::Keys(_) | Rows::Fields(_) => Err(TitoError::Internal(
+            "A scan was answered with the rows of another request".to_string(),
+        )),
+    }
+}
+
+pub(crate) fn field_rows(rows: Rows) -> Result<Vec<Option<Vec<Option<Value>>>>, TitoError> {
+    match rows {
+        Rows::Fields(records) => Ok(records),
+        Rows::Keys(_) | Rows::Scan(_) => Err(TitoError::Internal(
+            "A projected read was answered with the rows of another request".to_string(),
         )),
     }
 }
@@ -179,7 +215,7 @@ impl<T: Send + 'static> Batch for Read<T> {
     ) -> Result<T, TitoError> {
         let rows = answers.next()?;
         let found = (self.answer)(rows)?;
-        tx.remember(found.records, self.guard).await;
+        tx.remember(found.records, found.guarded, self.guard).await;
         Ok(found.value)
     }
 }

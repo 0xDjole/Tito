@@ -1,7 +1,6 @@
 use crate::{TitoError, TitoModel};
 use async_trait::async_trait;
 use serde::de::DeserializeOwned;
-use serde::Deserialize;
 use serde::Serialize;
 use std::future::Future;
 use std::ops::Range;
@@ -152,6 +151,12 @@ pub enum TitoIndexBound {
     Excluded(Vec<TitoIndexField>),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TitoStorage {
+    Json,
+    Row { table_id: i64 },
+}
+
 pub trait TitoModelTrait {
     fn indexes(&self) -> Vec<TitoIndex>;
     fn table() -> String;
@@ -160,29 +165,16 @@ pub trait TitoModelTrait {
     fn key_prefix() -> String {
         format!("table:{}", Self::table())
     }
+
+    fn storage() -> TitoStorage {
+        TitoStorage::Json
+    }
 }
 
 #[derive(Default, Serialize, Debug)]
 pub struct TitoPaginated<T> {
     pub items: Vec<T>,
     pub cursor: Option<String>,
-}
-
-#[derive(Default, Serialize, Deserialize, Debug)]
-pub(crate) struct TitoCursor {
-    pub(crate) ids: Vec<Option<String>>,
-}
-
-impl TitoCursor {
-    pub(crate) fn first_id(&self) -> Result<String, TitoError> {
-        self.ids
-            .first()
-            .and_then(|id_option| id_option.as_ref())
-            .map(|id| id.to_string())
-            .ok_or(TitoError::InvalidInput(
-                "Cursor has no valid ID in first position".to_string(),
-            ))
-    }
 }
 
 impl<T> TitoPaginated<T> {

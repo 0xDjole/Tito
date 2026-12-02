@@ -126,7 +126,6 @@ enum Rule {
     UniqueTwice,
     NoField,
     EmptyText,
-    UniqueKeysOnly,
     UniquePart,
     EmptyPart,
     EmptyName,
@@ -175,12 +174,6 @@ impl TitoModelTrait for Refused {
                 fields: vec![scope, text("")],
                 value: TitoIndexValue::Full,
                 unique: false,
-            },
-            Rule::UniqueKeysOnly => TitoIndex {
-                name: "lib-index-refused-unique-keys-only",
-                fields: vec![scope],
-                value: TitoIndexValue::KeysOnly,
-                unique: true,
             },
             Rule::UniquePart => TitoIndex {
                 name: "lib-index-refused-unique-part",
@@ -1486,7 +1479,6 @@ async fn index_definitions_that_break_a_rule_are_refused_before_anything_is_writ
     let records = [
         Rule::NoField,
         Rule::EmptyText,
-        Rule::UniqueKeysOnly,
         Rule::UniquePart,
         Rule::EmptyPart,
         Rule::EmptyName,

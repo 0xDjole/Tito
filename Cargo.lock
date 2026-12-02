@@ -1185,19 +1185,21 @@ dependencies = [
 
 [[package]]
 name = "tito"
-version = "0.19.1"
+version = "0.20.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
  "chrono",
  "futures",
  "log",
+ "prost",
  "rand 0.8.7",
  "serde",
  "serde_json",
  "thiserror",
  "tikv-client",
  "tokio",
+ "tonic",
  "uuid",
 ]
 

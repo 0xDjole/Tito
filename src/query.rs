@@ -116,13 +116,13 @@ impl<E: TitoEngine, T: TitoModelConstraints> IndexQueryBuilder<E, T> {
             let more = rows.len() > limit as usize;
             rows.truncate(limit as usize);
             let cursor = match rows.last() {
-                Some((key, _)) if more => Some(encode_cursor(key)?),
+                Some((key, _)) if more => Some(encode_cursor(key)),
                 _ => None,
             };
-            let mut found = Found {
-                value: TitoPaginated::new(Vec::with_capacity(rows.len()), cursor),
-                records: Vec::new(),
-            };
+            let mut found = Found::records(
+                TitoPaginated::new(Vec::with_capacity(rows.len()), cursor),
+                Vec::new(),
+            );
             for (key, value) in rows {
                 let key = utf8_key(key)?;
                 let (item, record) = decode(key.as_str(), value.as_slice())?;

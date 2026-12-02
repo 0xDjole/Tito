@@ -28,8 +28,11 @@ The wrapper raises its open-file limit to 16,384 when the hard limit allows, as 
 runner does, and builds before starting a database. Its runtime is one PD and one TiKV
 process on loopback ports it reserves, with their data in a new temporary folder and TiKV started
 with the small settings the Server's host tests use (no reserved space, a 512 MiB block cache, 1,024
-open raft files and small raft-engine files). It supplies the existing `TITO_NATIVE_PD_URI` and
-`TITO_NATIVE_RUN_ID` declarations to the complete `cargo test --locked --all-targets` phase, where
+open raft files and small raft-engine files). TiKV advertises the port of `scripts/wire.py`, a
+plain TCP relay in front of it that counts the bytes each way and the gRPC requests sent, and
+reports them on a port of its own, so every client reaches TiKV through it. It supplies the
+existing `TITO_NATIVE_PD_URI` and `TITO_NATIVE_RUN_ID` declarations and `TITO_NATIVE_WIRE_URI`, the
+relay's report address, to the complete `cargo test --locked --all-targets` phase, where
 every Tito test runs on that PD and TiKV: the library tests of models, indexes and the queue
 (`src/tito_tests/`, `src/queue/`) and the native cases in `tests/`. There is no in-memory stand-in,
 and a test checks results by reading TiKV after the commit, never trips or the keys a path read.
@@ -75,6 +78,33 @@ Every native case is mandatory:
   the abandoned transaction back with the client's lock cleanup on that key, no lock is left, the
   reads find nothing of the abandoned transaction, the create commits, and the committed primary is
   untouched;
+- projected reads of models kept as TiDB rows: the fields of a record agree with its full read in
+  one batch, floats, negative and unsigned integers, booleans, nulls and nested fields come back
+  exact, a missing record answers nothing and several records answer in the order asked; a
+  projected read answers its own transaction's create, update and remove, and a transaction that
+  began before another one's update keeps its snapshot; an edit after only a projected read is
+  refused, and an edit after a projected and a full read moves the unique entry: the old value stops
+  resolving and the new one finds the same record; a projected read for share conflicts with an
+  update of its record; five rows page through `scan_records` and an index in pages of two, an
+  index rebuilt from the rows holds the same records, and an index cursor is refused by the scan; a selected field the record lacks or a field of the wrong
+  type fails the read, overlapping, repeated or malformed fields and a JSON model are refused; a
+  projected read that meets a lock whose primary was never written passes it once its lifetime ends;
+  and after TiKV splits the region that holds four records between the second and the third, a
+  projected read of the four answers every one from the two new regions;
+- the bytes of a projected read stay flat while the record grows: through the relay, a full read
+  and a read of three fields each send one request, and after the record's reserved keys grow by
+  more than 400 KB the full read carries them while the projected read stays within 16 bytes of its
+  size before; the case prints the median bytes and the p50 and p95 latency of 200 reads of each;
+- unique indexes that hold only the record id: the entry holds the id as a JSON string, the id
+  lookup and an id page find it, and a whole read of it is refused; a second holder is refused, two
+  concurrent claims of one value conflict and the loser's retry ends in `UniqueViolation`; an edit
+  after only an id lookup is refused; a key change makes the old value stop resolving and the new
+  one name the same record, inside the moving transaction and after its commit, frees the old value
+  for a new record, and conflicts with an id lookup for share of that record; a removed record frees
+  its value; a rebuild writes id entries for records stored before the index, refuses two holders
+  of one value and passes once one is left; and through the relay the id lookup sends one request
+  and stays within 16 bytes of its size while the record's reserved keys grow by more than 400 KB,
+  which a full-copy unique lookup of the same record carries;
 - a note whose key holds a live lock waits for it as a single read does: with the locks of a
   prewrite that failed on a third key left on its primary and on the record key, a plain client
   batch read gives up while the lock lives, and the note is answered only after the lock's TTL has

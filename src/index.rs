@@ -33,6 +33,7 @@ pub(crate) struct RememberedEntry {
 
 enum Stored<'a> {
     KeysOnly,
+    Id(&'a [u8]),
     Full(&'a [u8]),
     Part(&'a [u8]),
 }
@@ -40,6 +41,7 @@ enum Stored<'a> {
 fn stored<'a>(key: &str, value: &'a [u8]) -> Result<Stored<'a>, TitoError> {
     match value.first() {
         None => Ok(Stored::KeysOnly),
+        Some(b'"') => Ok(Stored::Id(value)),
         Some(b'{') => Ok(Stored::Full(value)),
         Some(b'[') => Ok(Stored::Part(value)),
         Some(_) => Err(TitoError::IndexError(format!(
@@ -92,9 +94,9 @@ fn validate_index(index: &TitoIndex) -> Result<(), TitoError> {
         )));
     }
     validate_values(index.name, &index.fields)?;
-    if index.unique && index.value != TitoIndexValue::Full {
+    if index.unique && matches!(index.value, TitoIndexValue::Part(_)) {
         return Err(TitoError::IndexError(format!(
-            "Unique index '{}' must hold Full copies",
+            "Unique index '{}' must hold Full copies or only the record id (KeysOnly)",
             index.name
         )));
     }
@@ -162,6 +164,8 @@ pub(crate) fn entry_bytes(
             "Index '{}' keeps full copies, which needs a record stored as an object",
             entry.name
         ))),
+        TitoIndexValue::KeysOnly if entry.unique => serde_json::to_vec(id)
+            .map_err(|error| TitoError::SerializationFailed(error.to_string())),
         TitoIndexValue::KeysOnly => Ok(Vec::new()),
         TitoIndexValue::Part(paths) => part_bytes(paths, id, json),
     }
@@ -299,6 +303,11 @@ fn copied_record<T: TitoModelTrait + DeserializeOwned>(
                 "Index key '{key}' is a KeysOnly entry and holds no record"
             )))
         }
+        Stored::Id(_) => {
+            return Err(TitoError::IndexError(format!(
+            "Index key '{key}' holds only a record id; read it with read_unique_id or execute_ids"
+        )))
+        }
         Stored::Part(_) => {
             return Err(TitoError::IndexError(format!(
                 "Index key '{key}' is a Part entry; read it with execute_part"
@@ -328,6 +337,11 @@ pub(crate) fn part_copy<P: DeserializeOwned>(key: &str, value: &[u8]) -> Result<
                 "Index key '{key}' is a KeysOnly entry and holds no part"
             )))
         }
+        Stored::Id(_) => {
+            return Err(TitoError::IndexError(format!(
+                "Index key '{key}' holds only a record id; read it with execute_ids"
+            )))
+        }
         Stored::Full(_) => {
             return Err(TitoError::IndexError(format!(
                 "Index key '{key}' holds a full record; read it with execute"
@@ -353,6 +367,7 @@ pub(crate) fn entry_id<T: TitoModelTrait + DeserializeOwned>(
 ) -> Result<String, TitoError> {
     match stored(key, value)? {
         Stored::KeysOnly => Ok(key_id(key)),
+        Stored::Id(bytes) => stored_id(key, bytes),
         Stored::Part(bytes) => {
             let (id, _): (String, IgnoredAny) = serde_json::from_slice(bytes).map_err(|error| {
                 TitoError::DeserializationFailed(format!(
@@ -368,6 +383,45 @@ pub(crate) fn entry_id<T: TitoModelTrait + DeserializeOwned>(
         }
         Stored::Full(_) => Ok(full_copy::<T>(key, value)?.id()),
     }
+}
+
+pub(crate) fn unique_id(key: &str, value: &[u8]) -> Result<String, TitoError> {
+    match stored(key, value)? {
+        Stored::Id(bytes) => stored_id(key, bytes),
+        Stored::Full(_) => Err(TitoError::IndexError(format!(
+            "Index key '{key}' holds a full record; read it with read_unique"
+        ))),
+        Stored::KeysOnly | Stored::Part(_) => Err(TitoError::IndexError(format!(
+            "Index key '{key}' is no entry of a unique index"
+        ))),
+    }
+}
+
+pub(crate) fn unique_holder<T: TitoModelTrait + DeserializeOwned>(
+    key: &str,
+    value: &[u8],
+) -> Result<String, TitoError> {
+    match stored(key, value)? {
+        Stored::Id(bytes) => stored_id(key, bytes),
+        Stored::Full(_) => Ok(unique_copy::<T>(key, value)?.id()),
+        Stored::KeysOnly | Stored::Part(_) => Err(TitoError::IndexError(format!(
+            "Index key '{key}' is no entry of a unique index"
+        ))),
+    }
+}
+
+fn stored_id(key: &str, bytes: &[u8]) -> Result<String, TitoError> {
+    let id: String = serde_json::from_slice(bytes).map_err(|error| {
+        TitoError::DeserializationFailed(format!(
+            "Failed to deserialize the record id of index key '{key}': {error}"
+        ))
+    })?;
+    if id.is_empty() {
+        return Err(TitoError::IndexError(format!(
+            "Index key '{key}' holds an empty record id"
+        )));
+    }
+    Ok(id)
 }
 
 pub(crate) fn query_range(

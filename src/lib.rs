@@ -10,6 +10,8 @@ pub use base::{TitoModel, MAX_SAVE_BYTES};
 
 mod read;
 
+mod row;
+
 pub use read::{Batch, BatchAnswers, BatchRequests, Read};
 
 mod utils;
@@ -33,7 +35,7 @@ mod tito_tests;
 pub use error::TitoError;
 pub use types::{
     Guard, TitoEngine, TitoIndex, TitoIndexBound, TitoIndexField, TitoIndexValue, TitoModelTrait,
-    PARTITION_DIGITS,
+    TitoStorage, PARTITION_DIGITS,
 };
 
 pub use queue::{

@@ -68,6 +68,19 @@ TITO_NATIVE_CASES = {
     "native_a_single_read_that_meets_a_lock_whose_primary_was_never_written_passes_it_once_its_lifetime_ends",
     "native_a_scan_that_meets_a_lock_whose_primary_was_never_written_passes_it_once_its_lifetime_ends",
     "native_a_create_that_meets_a_lock_whose_primary_was_never_written_passes_it_once_its_lifetime_ends",
+    "native_a_projected_read_answers_the_selected_fields_of_the_record_a_full_read_returns",
+    "native_a_projected_read_sees_the_writes_of_its_own_transaction_and_the_snapshot_of_others",
+    "native_an_edit_after_a_projected_read_needs_the_full_record_and_keeps_its_indexes",
+    "native_a_projected_read_for_share_conflicts_with_an_update_of_its_record",
+    "native_row_records_page_through_scans_and_index_pages_across_cursors",
+    "native_a_projected_read_of_a_record_without_a_selected_field_fails",
+    "native_a_projected_read_finds_its_records_on_both_sides_of_a_region_split",
+    "native_a_projected_read_that_meets_a_lock_whose_primary_was_never_written_passes_it_once_its_lifetime_ends",
+    "native_the_bytes_of_a_projected_read_stay_flat_while_the_full_read_grows",
+    "native_an_id_only_unique_entry_holds_the_record_id_and_concurrent_claims_conflict",
+    "native_a_key_change_frees_the_old_value_of_an_id_only_unique_index",
+    "native_an_index_rebuild_writes_id_only_unique_entries_and_refuses_two_holders",
+    "native_the_bytes_of_an_id_lookup_stay_flat_while_the_record_grows",
 }
 
 
@@ -119,6 +132,7 @@ def source_hashes(root):
         root / "Cargo.toml",
         root / "Cargo.lock",
         root / "scripts/verify.py",
+        root / "scripts/wire.py",
     }
     for directory in ["src", "tests", "examples"]:
         paths.update(
@@ -150,6 +164,7 @@ class OwnedRuntime:
         self.processes = []
         self.data = None
         self.endpoint = None
+        self.wire = None
         self.cleanup_attempts = []
         self.artifacts.mkdir(mode=0o700)
         self.persist()
@@ -166,6 +181,7 @@ class OwnedRuntime:
                     for entry in self.processes
                 ],
                 "endpoint": self.endpoint,
+                "wire": self.wire,
                 "cleanup_attempts": self.cleanup_attempts,
                 **extra,
             },
@@ -193,12 +209,13 @@ class OwnedRuntime:
         self.persist()
         with contextlib.ExitStack() as reservations:
             ports = []
-            for _ in range(4):
+            for _ in range(6):
                 listener = reservations.enter_context(socket.socket())
                 listener.bind(("127.0.0.1", 0))
                 ports.append(listener.getsockname()[1])
-        client, peer, store, status = ports
+        client, peer, store, status, wire, stats = ports
         self.endpoint = f"http://127.0.0.1:{client}"
+        self.wire = f"127.0.0.1:{stats}"
         name = f"{self.run_id}-pd"
         self.persist()
         self.start_process(
@@ -215,6 +232,17 @@ class OwnedRuntime:
             ],
         )
         self.wait_member(name)
+        self.start_process(
+            f"{self.run_id}-wire",
+            Path(sys.executable),
+            [
+                "-I",
+                str(Path(__file__).resolve().parent / "wire.py"),
+                f"--listen={wire}",
+                f"--target={store}",
+                f"--stats={stats}",
+            ],
+        )
         config = self.data / "tikv.toml"
         config.write_text(TIKV_CONFIG)
         self.start_process(
@@ -224,13 +252,13 @@ class OwnedRuntime:
                 f"--config={config}",
                 f"--pd={self.endpoint}",
                 f"--addr=127.0.0.1:{store}",
-                f"--advertise-addr=127.0.0.1:{store}",
+                f"--advertise-addr=127.0.0.1:{wire}",
                 f"--status-addr=127.0.0.1:{status}",
                 f"--advertise-status-addr=127.0.0.1:{status}",
                 f"--data-dir={self.data / 'tikv'}",
             ],
         )
-        self.wait_store(f"127.0.0.1:{store}")
+        self.wait_store(f"127.0.0.1:{wire}")
 
     def exited(self):
         return [
@@ -340,7 +368,7 @@ class Verification:
         self.environment = os.environ.copy()
         for key in list(self.environment):
             if key.startswith(("CARGO_MANIFEST_", "CARGO_PKG_")) or key in {
-                "TITO_NATIVE_PD_URI", "TITO_NATIVE_RUN_ID"
+                "TITO_NATIVE_PD_URI", "TITO_NATIVE_RUN_ID", "TITO_NATIVE_WIRE_URI"
             }:
                 self.environment.pop(key)
         self.environment["CARGO_BUILD_JOBS"] = "4"
@@ -402,6 +430,7 @@ class Verification:
                 **self.environment,
                 "TITO_NATIVE_PD_URI": self.runtime.endpoint.removeprefix("http://"),
                 "TITO_NATIVE_RUN_ID": self.runtime.run_id,
+                "TITO_NATIVE_WIRE_URI": self.runtime.wire,
             }
             output = self.command("tito-all-targets", ["cargo", "test", "--locked", "--offline", "--all-targets"], environment)
             require_cases(output, TITO_NATIVE_CASES)
