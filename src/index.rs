@@ -2,7 +2,7 @@ use crate::{
     error::TitoError,
     key_encoder::{encode_index_integer, encode_index_string},
     types::{TitoIndex, TitoIndexBound, TitoIndexField, TitoIndexValue, TitoModelTrait},
-    utils::prefix_end,
+    utils::{prefix_end, sanitize_json_error},
 };
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde_json::{Map, Value};
@@ -165,7 +165,7 @@ pub(crate) fn entry_bytes(
             entry.name
         ))),
         TitoIndexValue::KeysOnly if entry.unique => serde_json::to_vec(id)
-            .map_err(|error| TitoError::SerializationFailed(error.to_string())),
+            .map_err(|error| TitoError::SerializationFailed(sanitize_json_error(&error))),
         TitoIndexValue::KeysOnly => Ok(Vec::new()),
         TitoIndexValue::Part(paths) => part_bytes(paths, id, json),
     }
@@ -210,7 +210,7 @@ pub(crate) fn part_bytes(paths: &[&str], id: &str, json: &Value) -> Result<Vec<u
         copy_path(json, &steps, &mut part);
     }
     serde_json::to_vec(&Value::Array(vec![Value::String(id.to_string()), part]))
-        .map_err(|error| TitoError::SerializationFailed(error.to_string()))
+        .map_err(|error| TitoError::SerializationFailed(sanitize_json_error(&error)))
 }
 
 fn copy_path(source: &Value, path: &[&str], target: &mut Value) {
@@ -316,7 +316,8 @@ fn copied_record<T: TitoModelTrait + DeserializeOwned>(
     };
     let record: T = serde_json::from_slice(bytes).map_err(|error| {
         TitoError::DeserializationFailed(format!(
-            "Failed to deserialize the copied record of index key '{key}': {error}"
+            "Failed to deserialize the copied record of index key '{key}': {}",
+            sanitize_json_error(&error)
         ))
     })?;
     if !entries(&record)?.iter().any(|entry| {
@@ -350,7 +351,8 @@ pub(crate) fn part_copy<P: DeserializeOwned>(key: &str, value: &[u8]) -> Result<
     };
     let (id, part): (String, P) = serde_json::from_slice(bytes).map_err(|error| {
         TitoError::DeserializationFailed(format!(
-            "Failed to deserialize the part of index key '{key}': {error}"
+            "Failed to deserialize the part of index key '{key}': {}",
+            sanitize_json_error(&error)
         ))
     })?;
     if key_id(key) != id {
@@ -371,7 +373,8 @@ pub(crate) fn entry_id<T: TitoModelTrait + DeserializeOwned>(
         Stored::Part(bytes) => {
             let (id, _): (String, IgnoredAny) = serde_json::from_slice(bytes).map_err(|error| {
                 TitoError::DeserializationFailed(format!(
-                    "Failed to deserialize the part of index key '{key}': {error}"
+                    "Failed to deserialize the part of index key '{key}': {}",
+                    sanitize_json_error(&error)
                 ))
             })?;
             if key_id(key) != id {
@@ -413,7 +416,8 @@ pub(crate) fn unique_holder<T: TitoModelTrait + DeserializeOwned>(
 fn stored_id(key: &str, bytes: &[u8]) -> Result<String, TitoError> {
     let id: String = serde_json::from_slice(bytes).map_err(|error| {
         TitoError::DeserializationFailed(format!(
-            "Failed to deserialize the record id of index key '{key}': {error}"
+            "Failed to deserialize the record id of index key '{key}': {}",
+            sanitize_json_error(&error)
         ))
     })?;
     if id.is_empty() {

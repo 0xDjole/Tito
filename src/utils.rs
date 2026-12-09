@@ -48,3 +48,17 @@ pub(crate) fn key_after_bytes(key: &[u8]) -> Vec<u8> {
     after.push(0);
     after
 }
+
+pub(crate) fn sanitize_json_error(error: &serde_json::Error) -> String {
+    let category = match error.classify() {
+        serde_json::error::Category::Io => "io",
+        serde_json::error::Category::Syntax => "syntax",
+        serde_json::error::Category::Data => "data",
+        serde_json::error::Category::Eof => "eof",
+    };
+    format!(
+        "JSON {category} error at line {} column {}",
+        error.line(),
+        error.column()
+    )
+}

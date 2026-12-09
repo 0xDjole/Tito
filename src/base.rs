@@ -14,7 +14,7 @@ use crate::{
         Guard, Sealed, TitoEngine, TitoIndexField, TitoIndexValue, TitoModelConstraints,
         TitoPaginated, TitoStorage, TitoTransaction,
     },
-    utils::{key_after_bytes, prefix_end, prefix_end_bytes},
+    utils::{key_after_bytes, prefix_end, prefix_end_bytes, sanitize_json_error},
 };
 
 use base64::{engine::general_purpose, Engine};
@@ -88,11 +88,13 @@ fn storage_range<T: TitoModelConstraints>() -> Result<(Vec<u8>, Vec<u8>), TitoEr
 }
 
 fn record_json<T: TitoModelConstraints>(record: &T) -> Result<Value, TitoError> {
-    serde_json::to_value(record).map_err(|error| TitoError::SerializationFailed(error.to_string()))
+    serde_json::to_value(record)
+        .map_err(|error| TitoError::SerializationFailed(sanitize_json_error(&error)))
 }
 
 fn json_bytes(json: &Value) -> Result<Vec<u8>, TitoError> {
-    serde_json::to_vec(json).map_err(|error| TitoError::SerializationFailed(error.to_string()))
+    serde_json::to_vec(json)
+        .map_err(|error| TitoError::SerializationFailed(sanitize_json_error(&error)))
 }
 
 fn stored_value<T: TitoModelConstraints>(json: &Value, bytes: &[u8]) -> Result<Vec<u8>, TitoError> {
@@ -121,12 +123,12 @@ fn stored_record<T: TitoModelConstraints>(
         TitoError::DeserializationFailed(format!("Failed to deserialize record '{key}': {error}"))
     };
     let record: T = match T::storage() {
-        TitoStorage::Json => {
-            serde_json::from_slice(bytes).map_err(|error| failed(error.to_string()))?
-        }
+        TitoStorage::Json => serde_json::from_slice(bytes)
+            .map_err(|error| failed(sanitize_json_error(&error)))?,
         TitoStorage::Row { .. } => {
             let document = row_document(bytes).map_err(|error| failed(error.to_string()))?;
-            serde_json::from_value(document).map_err(|error| failed(error.to_string()))?
+            serde_json::from_value(document)
+                .map_err(|error| failed(sanitize_json_error(&error)))?
         }
     };
     if record.id() != id {
@@ -367,7 +369,8 @@ impl<T: TitoModelConstraints> TitoModel<TiKVBackend, T> {
                 let part =
                     serde_json::from_value::<P>(Value::Object(document)).map_err(|error| {
                         TitoError::DeserializationFailed(format!(
-                            "Failed to deserialize the fields of record '{key}': {error}"
+                            "Failed to deserialize the fields of record '{key}': {}",
+                            sanitize_json_error(&error)
                         ))
                     })?;
                 found.value.push(part);

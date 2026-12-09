@@ -17,6 +17,7 @@ use super::worker::{
 use super::{duration_millis, Queue, QueueEvent, QueueHandlerResult, QueuePullCursor};
 use crate::key_encoder::encode_index_string;
 use crate::types::{Sealed, TitoEngine, TitoTransaction, PARTITION_DIGITS};
+use crate::utils::sanitize_json_error;
 use crate::TitoError;
 
 #[derive(Debug, Clone)]
@@ -109,7 +110,7 @@ impl<E: TitoEngine> Queue<E> {
 
         serde_json::from_slice::<T>(&bytes)
             .map(Some)
-            .map_err(|e| TitoError::DeserializationFailed(e.to_string()))
+            .map_err(|e| TitoError::DeserializationFailed(sanitize_json_error(&e)))
     }
 
     async fn put_json<T: Serialize>(
@@ -117,8 +118,8 @@ impl<E: TitoEngine> Queue<E> {
         key: &str,
         value: &T,
     ) -> Result<(), TitoError> {
-        let bytes =
-            serde_json::to_vec(value).map_err(|e| TitoError::SerializationFailed(e.to_string()))?;
+        let bytes = serde_json::to_vec(value)
+            .map_err(|e| TitoError::SerializationFailed(sanitize_json_error(&e)))?;
         tx.put(key.as_bytes(), bytes)
             .await
             .map_err(|e| TitoError::UpdateFailed(format!("Put cluster queue key: {}", e)))
@@ -140,7 +141,7 @@ impl<E: TitoEngine> Queue<E> {
         let mut nodes = Vec::with_capacity(entries.len());
         for (key, value) in entries {
             let node = serde_json::from_slice::<ClusterWorkerNode>(&value)
-                .map_err(|e| TitoError::DeserializationFailed(e.to_string()))?;
+                .map_err(|e| TitoError::DeserializationFailed(sanitize_json_error(&e)))?;
             if key != self.node_key(&node.node_id).into_bytes() {
                 return Err(TitoError::DeserializationFailed(
                     "Cluster queue node row names another node".to_string(),

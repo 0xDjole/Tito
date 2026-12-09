@@ -28,6 +28,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::types::{Sealed, TitoEngine, TitoKvPair, TitoTransaction, PARTITION_DIGITS};
+use crate::utils::sanitize_json_error;
 use crate::{encode_index_integer, TitoError};
 
 pub const MAX_QUEUE_EVENT_BYTES: usize = 1024 * 1024;
@@ -242,7 +243,7 @@ impl<E: TitoEngine> Queue<E> {
         value: &[u8],
     ) -> Result<QueueEvent<T>, TitoError> {
         serde_json::from_slice::<QueueEvent<T>>(value)
-            .map_err(|e| TitoError::DeserializationFailed(e.to_string()))
+            .map_err(|e| TitoError::DeserializationFailed(sanitize_json_error(&e)))
     }
 
     fn read_pending_entry(value: &[u8]) -> Result<PendingQueueEntry, TitoError> {
@@ -251,7 +252,7 @@ impl<E: TitoEngine> Queue<E> {
             owner.validate()?;
         }
         let value = serde_json::to_value(&event)
-            .map_err(|error| TitoError::SerializationFailed(error.to_string()))?;
+            .map_err(|error| TitoError::SerializationFailed(sanitize_json_error(&error)))?;
 
         Ok(PendingQueueEntry {
             value,
@@ -261,8 +262,8 @@ impl<E: TitoEngine> Queue<E> {
     }
 
     fn serialize_new_event<T: Serialize>(event: &QueueEvent<T>) -> Result<Vec<u8>, TitoError> {
-        let bytes =
-            serde_json::to_vec(event).map_err(|e| TitoError::SerializationFailed(e.to_string()))?;
+        let bytes = serde_json::to_vec(event)
+            .map_err(|e| TitoError::SerializationFailed(sanitize_json_error(&e)))?;
         if bytes.len() > MAX_QUEUE_EVENT_BYTES {
             return Err(TitoError::InvalidInput(format!(
                 "Serialized queue event exceeds the {MAX_QUEUE_EVENT_BYTES}-byte limit"
@@ -624,7 +625,7 @@ impl<E: TitoEngine> Queue<E> {
                         )));
                     }
                     let next_payload = serde_json::to_value(&next.payload)
-                        .map_err(|error| TitoError::SerializationFailed(error.to_string()))?;
+                        .map_err(|error| TitoError::SerializationFailed(sanitize_json_error(&error)))?;
                     let current_payload = current.value.get("payload").ok_or_else(|| {
                         TitoError::DeserializationFailed("Queue event missing payload".to_string())
                     })?;
@@ -1342,6 +1343,30 @@ mod tests {
             Err(TitoError::DeserializationFailed(_))
         ));
         assert!(get_raw(&isolated.engine, &dangling_index).await.is_some());
+    }
+
+    #[test]
+    fn deserialization_errors_omit_literal_payload_values() {
+        #[derive(Clone, Debug, Deserialize)]
+        struct StrictPayload {
+            count: u32,
+        }
+
+        let raw = serde_json::to_vec(&serde_json::json!({
+            "id": "evt-1",
+            "key": "entry:1",
+            "payload": {
+                "count": "patient.secret@example.com +38761123456"
+            },
+            "timestamp": 1
+        }))
+        .unwrap();
+
+        let error = Queue::<TiKVBackend>::read_event_from_value::<StrictPayload>(&raw).unwrap_err();
+        let message = error.to_string();
+        assert!(!message.contains("patient.secret@example.com"));
+        assert!(!message.contains("+38761123456"));
+        assert!(message.contains("JSON data error"));
     }
 
     #[tokio::test]
