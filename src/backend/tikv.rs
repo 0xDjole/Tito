@@ -869,31 +869,67 @@ impl TiKVTransaction {
                 Request::Fields(fields) => projections.push(fields),
             }
         }
-        let (found, projected) = try_join(
-            self.read_keys(keys),
-            try_join_all(projections.into_iter().map(|fields| self.project(fields))),
-        )
-        .await?;
+        let mixed = if projections.is_empty()
+            && !scans.is_empty()
+            && !self.wrote.load(Ordering::Acquire)
+            && self
+                .missing
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+            && self
+                .records
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+        {
+            let _snapshot = self.inner.lock().await;
+            if self.wrote.load(Ordering::Acquire) {
+                None
+            } else {
+                self.coprocessor
+                    .mixed(&keys, &scans, self.start_version)
+                    .await
+            }
+        } else {
+            None
+        };
+        let (found, projected, pages) = if let Some((found, pages)) = mixed {
+            let present = found.iter().map(|(key, _)| key).collect::<HashSet<_>>();
+            self.missing
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend(keys.into_iter().filter(|key| !present.contains(key)));
+            (found, Vec::new(), pages)
+        } else {
+            let (found, projected) = try_join(
+                self.read_keys(keys),
+                try_join_all(projections.into_iter().map(|fields| self.project(fields))),
+            )
+            .await?;
+
+            let mut pages = Vec::with_capacity(scans.len());
+            for scan in scans {
+                let r#type = if scan.reverse {
+                    ScanType::Reverse
+                } else {
+                    ScanType::Forward
+                };
+                pages.push(
+                    self.scan_pages(
+                        scan.start,
+                        scan.end,
+                        scan.limit,
+                        r#type,
+                        SCAN_RPC_FIRST_ROWS,
+                    )
+                    .await?,
+                );
+            }
+            (found, projected, pages)
+        };
         let found: HashMap<Vec<u8>, Vec<u8>> = found.into_iter().collect();
         let mut projected = projected.into_iter();
-        let mut pages = Vec::with_capacity(scans.len());
-        for scan in scans {
-            let r#type = if scan.reverse {
-                ScanType::Reverse
-            } else {
-                ScanType::Forward
-            };
-            pages.push(
-                self.scan_pages(
-                    scan.start,
-                    scan.end,
-                    scan.limit,
-                    r#type,
-                    SCAN_RPC_FIRST_ROWS,
-                )
-                .await?,
-            );
-        }
         let mut pages = pages.into_iter();
         let mut rows = Vec::with_capacity(requests.len());
         for request in requests {

@@ -37,6 +37,7 @@ purge-threshold = "256MB"
 target-file-size = "32MB"
 """
 TITO_NATIVE_CASES = {
+    "native_mixed_reads_share_a_request_and_preserve_guards_and_pending_writes",
     "native_reads_forty_one_mib_records_through_byte_bounded_requests",
     "native_index_entries_of_a_large_record_hold_full_copies_keys_only_and_parts",
     "native_a_save_under_the_bound_commits_its_copies_and_a_larger_one_is_refused_before_writing",

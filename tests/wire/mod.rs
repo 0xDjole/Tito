@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 use tito::backend::tikv::TiKVBackend;
-use tito::{Read, TitoEngine};
+use tito::{Batch, TitoEngine, TitoError};
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 
@@ -33,17 +33,14 @@ async fn traffic() -> Traffic {
     }
 }
 
-pub async fn measured<T: Send + 'static>(
-    engine: &TiKVBackend,
-    note: Read<T>,
-) -> (T, Traffic, Duration) {
+pub async fn measured<B>(engine: &TiKVBackend, note: B) -> (B::Output, Traffic, Duration)
+where
+    B: Batch<Error = TitoError> + Clone,
+{
     let before = traffic().await;
     let started = Instant::now();
     let answer = engine
-        .transaction(|tx| {
-            let note = note.clone();
-            async move { tx.batch_get(note).await }
-        })
+        .transaction(move |tx| async move { tx.batch_get(note).await })
         .await
         .expect("Read through the counted wire");
     let took = started.elapsed();

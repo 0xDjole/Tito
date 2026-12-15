@@ -1,3 +1,4 @@
+mod mixed;
 use crate::error::TitoError;
 use crate::row::{json_path, projected_rows, ProjectedRow, DOCUMENT_COLUMN, ID_COLUMN};
 use crate::utils::key_after_bytes;

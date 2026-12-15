@@ -7,8 +7,8 @@ A database layer on TiKV with indexing, transactions, and a built-in partitioned
 - **Models**: `create`, `update` and `remove` write a record with its index entries in the caller's transaction,
   and read nothing
 - **Reads are notes**: a `Read<T>` names what it reads and its guard; `tx.batch_get` sends a tuple of up to eight of
-  them, or a `Vec` of any number, every key in one TiKV batch read and then each index page, and answers in the order
-  asked
+  them, or a `Vec` of any number, and returns answers in request order. Independent keys and bounded index pages can
+  share a TiKV `BatchCommands` request on a clean snapshot
 - **One kind of index**: `indexes()` returns the record's `TitoIndex { name, fields, value, unique }` entries, which
   hold the whole record (`Full`), nothing (`KeysOnly`; a unique one holds the record id) or named fields (`Part`)
 - **Projected reads**: a model kept as a TiDB row reads chosen fields through TiKV's coprocessor, so only those fields
@@ -207,9 +207,14 @@ fails is corrupt storage and returns `TitoError::DeserializationFailed`.
 `tx.batch_get(batch)` takes a note, a tuple of 2 to 8 batches, or a `Vec` of batches, and answers in the order given.
 A `Vec<B>` answers `Vec<B::Output>` with `B::Error`, for a list whose length the request decides (one
 `read_unique_maybe` note per audience or per stock location); an empty `Vec` answers an empty `Vec` and adds nothing,
-so a batch of nothing else makes no trip. A `Vec` can sit inside a tuple and hold tuples. Every key of every note goes
-in one TiKV batch read, then each index page is read in turn, so a batch costs one trip for its keys and one for each
-index page. A key this transaction already read or wrote is answered from its memory, so keys that are all known send
+so a batch of nothing else makes no trip. A `Vec` can sit inside a tuple and hold tuples.
+On a clean snapshot, independent exact keys and scans, or multiple scans, can travel together. Tito splits each
+range by region and sends a `BatchCommands` message per leader store. A warm single-store read can use one
+message when it fits within 1,024 keys, 256 regional commands, 201 rows per scan including lookahead, and
+4 MiB of request data. Routing a cold request can require additional calls. Tito matches replies by request ID,
+orders each range and applies its limit after joining the pieces. Missing replies, locks and region errors retry the
+read through the transaction client. A write buffer, cached records, projections or an oversized read also use
+the regular transaction path. A key this transaction already read or wrote is answered from its memory, so keys that are all known send
 nothing, and a key a batch read did not find stays known as missing. A read that depends on another
 goes in the next call. A tuple's error is its first element's, and every other element's error converts into it
 (`B::Error: Into<A::Error>`). The `Batch` trait (`requests`, `answer`) lets an application type be one element of a
