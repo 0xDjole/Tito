@@ -1,7 +1,9 @@
 use crate::backend::coprocessor::{Coprocessor, Projected};
 use crate::error::TitoError;
+use crate::exact::{self, ExactBatch};
 use crate::fence::{guard_keys, note_guard, note_write, Guards};
 use crate::index::RememberedEntry;
+use crate::queue::QueueNotification;
 use crate::read::{FieldsRequest, Guarded, Noted, Request, Rows};
 use crate::row::{document_field, row_document, row_key};
 use crate::types::{
@@ -189,6 +191,18 @@ pub struct TiKVBackend {
     pub client: Arc<TransactionClient>,
     pub active_transactions: Arc<Mutex<HashMap<String, TiKVTransaction>>>,
     coprocessor: Arc<Coprocessor>,
+    notification: QueueNotification,
+}
+
+impl TiKVBackend {
+    pub fn with_notification(mut self, notification: QueueNotification) -> Self {
+        self.notification = notification;
+        self
+    }
+
+    pub fn notification(&self) -> &QueueNotification {
+        &self.notification
+    }
 }
 
 struct TransactionRegistration {
@@ -272,6 +286,7 @@ impl TitoEngine for TiKVBackend {
             missing: Arc::new(std::sync::Mutex::new(HashSet::new())),
             inserts: Arc::new(std::sync::Mutex::new(HashMap::new())),
             refused: Arc::new(std::sync::Mutex::new(None)),
+            queue_wakes: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
             start_version,
             shared_fence_pick: rand::random(),
         })
@@ -312,7 +327,17 @@ impl TitoEngine for TiKVBackend {
             match result {
                 Ok(value) => match tx.clone().commit().await {
                     Ok(_) => {
+                        let wakes = {
+                            let mut guard = tx
+                                .queue_wakes
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            std::mem::take(&mut *guard)
+                        };
                         registration.finish().await;
+                        for (queue, partition) in wakes {
+                            self.notification.notify(&queue, partition);
+                        }
                         return Ok(value);
                     }
                     Err(e) => {
@@ -547,6 +572,7 @@ pub struct TiKVTransaction {
     missing: Arc<std::sync::Mutex<HashSet<Vec<u8>>>>,
     inserts: Arc<std::sync::Mutex<HashMap<Vec<u8>, TitoError>>>,
     refused: Arc<std::sync::Mutex<Option<TitoError>>>,
+    queue_wakes: Arc<std::sync::Mutex<BTreeSet<(String, u32)>>>,
     start_version: u64,
     shared_fence_pick: u64,
 }
@@ -903,7 +929,7 @@ impl TiKVTransaction {
             (found, Vec::new(), pages)
         } else {
             let (found, projected) = try_join(
-                self.read_keys(keys),
+                self.read_keys(keys, None),
                 try_join_all(projections.into_iter().map(|fields| self.project(fields))),
             )
             .await?;
@@ -1116,7 +1142,11 @@ impl TiKVTransaction {
         }
     }
 
-    async fn read_keys(&self, keys: Vec<Vec<u8>>) -> Result<Vec<TitoKvPair>, TitoError> {
+    async fn read_keys(
+        &self,
+        keys: Vec<Vec<u8>>,
+        mut budget: Option<usize>,
+    ) -> Result<Vec<TitoKvPair>, TitoError> {
         let asked = {
             let missing = self
                 .missing
@@ -1146,7 +1176,15 @@ impl TiKVTransaction {
                         .collect::<Vec<TitoKvPair>>()
                 });
             match result {
-                Ok(pairs) => found.extend(pairs),
+                Ok(pairs) => {
+                    // Refuse oversized exact reads before accumulating split replies.
+                    if let Some(remaining) = &mut budget {
+                        for (_, value) in &pairs {
+                            exact::charge(remaining, value.len())?;
+                        }
+                    }
+                    found.extend(pairs);
+                }
                 Err(error) if chunk.len() > 1 && exceeds_message_limit(&error) => {
                     let second = chunk.split_off(chunk.len() / 2);
                     chunks.push(second);
@@ -1310,12 +1348,31 @@ impl TitoTransaction for TiKVTransaction {
         .await
     }
 
+    async fn get_exact_batch(
+        &self,
+        prefix: &[u8],
+        keys: &[Vec<u8>],
+    ) -> Result<Vec<Option<TitoValue>>, TitoError> {
+        let batch = ExactBatch::new(prefix, keys)?;
+        let rows = match keys {
+            [] => return Ok(Vec::new()),
+            [key] => self
+                .get(key)
+                .await?
+                .map(|value| (key.clone(), value))
+                .into_iter()
+                .collect(),
+            _ => self.read_keys(batch.keys(), Some(batch.remaining)).await?,
+        };
+        batch.answer(rows)
+    }
+
     async fn get_keys<K: AsRef<[u8]> + Send>(
         &self,
         keys: Vec<K>,
         _sealed: Sealed,
     ) -> Result<Vec<TitoKvPair>, TitoError> {
-        self.read_keys(keys.iter().map(|key| key.as_ref().to_vec()).collect())
+        self.read_keys(keys.iter().map(|key| key.as_ref().to_vec()).collect(), None)
             .await
     }
 
@@ -1374,6 +1431,13 @@ impl TitoTransaction for TiKVTransaction {
             classify_tikv_error(e, "Transaction rollback failed", &self.had_retryable_error)
         })
     }
+
+    fn note_queue_wake(&self, queue: &str, partition: u32) {
+        self.queue_wakes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert((queue.to_string(), partition));
+    }
 }
 
 pub struct TiKV;
@@ -1394,6 +1458,7 @@ impl TiKV {
             client: Arc::new(client),
             active_transactions: Arc::new(Mutex::new(HashMap::new())),
             coprocessor: Arc::new(Coprocessor::new(endpoint_strings)),
+            notification: QueueNotification::default(),
         })
     }
 }

@@ -9,13 +9,14 @@ mod named_tests;
 pub(crate) mod test_engine;
 
 pub use cluster::{
-    run_cluster_worker, ClusterPartitionAssignment, ClusterPartitions, ClusterWorkerConfig,
-    ClusterWorkerNode,
+    run_cluster_worker, run_resumable_cluster_worker, ClusterPartitionAssignment,
+    ClusterPartitions, ClusterWorkerConfig, ClusterWorkerNode,
 };
 pub use partition::queue_partition_for_key;
 pub use types::{
-    QueueConfig, QueueDeletePage, QueueEvent, QueueHandlerOutcome, QueueHandlerResult, QueueOwner,
-    QueuePullCursor, QueuePullPage, QueueScanPage, MAX_QUEUE_OWNER_COMPONENT_BYTES,
+    QueueConfig, QueueDeletePage, QueueEvent, QueueHandlerOutcome, QueueHandlerResult,
+    QueueNotification, QueueNotifier, QueueOwner, QueuePullCursor, QueuePullPage, QueueScanPage,
+    MAX_QUEUE_OWNER_COMPONENT_BYTES,
 };
 
 use std::collections::HashMap;
@@ -29,7 +30,7 @@ use serde_json::Value;
 
 use crate::types::{Sealed, TitoEngine, TitoKvPair, TitoTransaction, PARTITION_DIGITS};
 use crate::utils::sanitize_json_error;
-use crate::{encode_index_integer, TitoError};
+use crate::{decode_index_integer, encode_index_integer, TitoError};
 
 pub const MAX_QUEUE_EVENT_BYTES: usize = 1024 * 1024;
 pub(crate) const QUEUE_SCAN_RPC_LIMIT: u32 = 16;
@@ -343,6 +344,7 @@ impl<E: TitoEngine> Queue<E> {
             .map_err(|e| TitoError::CreateFailed(e.to_string()))?;
         self.put_owner_index(tx, event.owner.as_ref(), pending_key.as_bytes())
             .await?;
+        tx.note_queue_wake(self.config.name(), partition);
 
         Ok(())
     }
@@ -357,6 +359,26 @@ impl<E: TitoEngine> Queue<E> {
                 async move { self.publish_in_tx(event, &tx).await }
             })
             .await
+    }
+
+    async fn peek_next_due_at(
+        &self,
+        tx: &E::Transaction,
+        partition: u32,
+        peek_start: Vec<u8>,
+        partition_end: &[u8],
+    ) -> Result<Option<i64>, TitoError> {
+        if peek_start.as_slice() >= partition_end {
+            return Ok(None);
+        }
+        let keys = tx
+            .scan_keys(peek_start..partition_end.to_vec(), 1)
+            .await
+            .map_err(|e| TitoError::QueryFailed(format!("Peek next due queue event: {e}")))?;
+        Ok(keys
+            .first()
+            .and_then(|key| self.pending_key_generation(key, partition))
+            .and_then(|(timestamp, _)| decode_index_integer(timestamp)))
     }
 
     pub async fn pull<T: DeserializeOwned + Clone + Send + Sync + 'static>(
@@ -378,10 +400,12 @@ impl<E: TitoEngine> Queue<E> {
                 "Queue cursor belongs to another queue or partition".into(),
             ));
         }
+        let partition_end = Self::prefix_end(&prefix);
         let limit = limit.max(1);
         self.engine
             .transaction(|tx| {
                 let cursor = cursor.clone();
+                let partition_end = partition_end.clone();
                 async move {
                 let now = Utc::now().timestamp_millis();
                 let (start, cycle_end, enqueue_horizon) = cursor
@@ -401,9 +425,13 @@ impl<E: TitoEngine> Queue<E> {
                     });
 
                 if start >= cycle_end {
+                    let next_due_at = self
+                        .peek_next_due_at(&tx, partition, start.max(cycle_end), &partition_end)
+                        .await?;
                     return Ok::<_, TitoError>(QueuePullPage {
                         events: Vec::new(),
                         next_cursor: None,
+                        next_due_at,
                     });
                 }
 
@@ -467,14 +495,21 @@ impl<E: TitoEngine> Queue<E> {
                     (scanned_full_page && next_start > start && next_start < cycle_end).then_some(
                         QueuePullCursor {
                             next_start,
-                            cycle_end,
+                            cycle_end: cycle_end.clone(),
                             enqueue_horizon,
                         },
                     );
+                let next_due_at = if next_cursor.is_none() {
+                    self.peek_next_due_at(&tx, partition, start.max(cycle_end), &partition_end)
+                        .await?
+                } else {
+                    None
+                };
 
                 Ok::<_, TitoError>(QueuePullPage {
                     events,
                     next_cursor,
+                    next_due_at,
                 })
                 }
             })
@@ -506,6 +541,57 @@ impl<E: TitoEngine> Queue<E> {
                 }
             })
             .await
+    }
+
+    /// Recheck one delivery or owner-scan result in a trusted claim or operator transaction.
+    /// A missing row means the invocation has already moved or been consumed. On a hit,
+    /// verify the returned owner, business key and payload before committing any decision.
+    /// The guard conflicts with a concurrent acknowledgment, replacement or claim.
+    pub async fn load_pending_in_tx<T: DeserializeOwned + Clone + Send + Sync + 'static>(
+        &self,
+        storage_key: &str,
+        expected_id: &str,
+        tx: &E::Transaction,
+    ) -> Result<Option<QueueEvent<T>>, TitoError> {
+        if expected_id.is_empty() || !storage_key.starts_with(&self.pending_prefix()) {
+            return Err(TitoError::InvalidInput(
+                "Expected a pending row of this queue and its logical event id".into(),
+            ));
+        }
+        let Some(bytes) = tx.get(storage_key.as_bytes()).await? else {
+            return Ok(None);
+        };
+        if bytes.len() > MAX_QUEUE_EVENT_BYTES {
+            return Err(TitoError::DeserializationFailed(
+                "Pending queue event exceeds the stored size limit".into(),
+            ));
+        }
+        let mut event = Self::read_event_from_value::<T>(&bytes)?;
+        if event.id != expected_id {
+            return Err(TitoError::InvalidInput(
+                "The pending queue row belongs to another event".into(),
+            ));
+        }
+        if let Some(owner) = &event.owner {
+            owner.validate()?;
+        }
+        let partition = self.partition_for_key(&event.key);
+        let matches = self
+            .pending_key_generation(storage_key.as_bytes(), partition)
+            .is_some_and(|(_, version)| {
+                self.pending_key(partition, event.timestamp, version, &event.id) == storage_key
+            });
+        if !matches {
+            return Err(TitoError::DeserializationFailed(
+                "Pending queue event disagrees with its storage key".into(),
+            ));
+        }
+
+        // Model fences do not cover queue rows. Preserve the exact bytes and enqueue
+        // version while making this key part of the transaction's write set.
+        tx.put(storage_key.as_bytes(), bytes).await?;
+        event.pending_key = Some(storage_key.to_owned());
+        Ok(Some(event))
     }
 
     pub async fn ack_in_tx<T>(
@@ -624,8 +710,9 @@ impl<E: TitoEngine> Queue<E> {
                             replacement_type.replacement()
                         )));
                     }
-                    let next_payload = serde_json::to_value(&next.payload)
-                        .map_err(|error| TitoError::SerializationFailed(sanitize_json_error(&error)))?;
+                    let next_payload = serde_json::to_value(&next.payload).map_err(|error| {
+                        TitoError::SerializationFailed(sanitize_json_error(&error))
+                    })?;
                     let current_payload = current.value.get("payload").ok_or_else(|| {
                         TitoError::DeserializationFailed("Queue event missing payload".to_string())
                     })?;
@@ -643,6 +730,9 @@ impl<E: TitoEngine> Queue<E> {
                         .map_err(|error| TitoError::CreateFailed(error.to_string()))?;
                     self.put_owner_index(&tx, next.owner.as_ref(), pending_key.as_bytes())
                         .await?;
+                    if next.timestamp <= Utc::now().timestamp_millis() {
+                        tx.note_queue_wake(self.config.name(), partition);
+                    }
                     Ok(())
                 }
             })
@@ -1362,7 +1452,10 @@ mod tests {
         }))
         .unwrap();
 
-        let error = Queue::<TiKVBackend>::read_event_from_value::<StrictPayload>(&raw).unwrap_err();
+        let error = match Queue::<TiKVBackend>::read_event_from_value::<StrictPayload>(&raw) {
+            Ok(event) => panic!("unexpected payload count {}", event.payload.count),
+            Err(error) => error,
+        };
         let message = error.to_string();
         assert!(!message.contains("patient.secret@example.com"));
         assert!(!message.contains("+38761123456"));

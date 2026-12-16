@@ -1,7 +1,10 @@
 use crate::{
     error::TitoError,
     key_encoder::{encode_index_integer, encode_index_string},
-    types::{TitoIndex, TitoIndexBound, TitoIndexField, TitoIndexValue, TitoModelTrait},
+    types::{
+        TitoIndex, TitoIndexBound, TitoIndexField, TitoIndexFieldType, TitoIndexValue,
+        TitoModelTrait,
+    },
     utils::{prefix_end, sanitize_json_error},
 };
 use serde::de::{DeserializeOwned, IgnoredAny};
@@ -275,6 +278,47 @@ fn key_id(key: &str) -> String {
     let mut segments = key_segments(key);
     segments.pop();
     segments.pop().unwrap_or_default()
+}
+
+pub(crate) fn matched_tuple(
+    key: &str,
+    name: &str,
+    prefix: &[TitoIndexField],
+    types: &[TitoIndexFieldType],
+) -> Result<(Vec<TitoIndexField>, String), TitoError> {
+    let malformed = || TitoError::IndexError(format!("Invalid nonunique tuple in index '{name}'"));
+    let (start, _) = query_range(name, prefix, None, None)?;
+    let suffix = key.strip_prefix(&start).ok_or_else(malformed)?;
+    let mut segments = key_segments(suffix);
+    if segments.pop().as_deref() != Some("") {
+        return Err(malformed());
+    }
+    let id = segments.pop().ok_or_else(malformed)?;
+    if segments.len() != types.len() || id.is_empty() || segments.iter().any(String::is_empty) {
+        return Err(malformed());
+    }
+    let tuple = segments
+        .into_iter()
+        .zip(types)
+        .map(|(segment, field)| match field {
+            TitoIndexFieldType::Text => Ok(TitoIndexField::Text(segment)),
+            TitoIndexFieldType::Number => {
+                let ordered = segment.parse::<u64>().map_err(|_| malformed())?;
+                Ok(TitoIndexField::Number((ordered ^ (1_u64 << 63)) as i64))
+            }
+        })
+        .collect::<Result<Vec<_>, TitoError>>()?;
+    // A malformed escape or noncanonical number must never become the next seek bound.
+    let mut canonical = encode_fields(&tuple);
+    if !tuple.is_empty() {
+        canonical.push(':');
+    }
+    canonical.push_str(&encode_index_string(&id));
+    canonical.push(':');
+    if canonical != suffix {
+        return Err(malformed());
+    }
+    Ok((tuple, id))
 }
 
 pub(crate) fn full_copy<T: TitoModelTrait + DeserializeOwned>(

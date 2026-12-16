@@ -90,6 +90,15 @@ pub trait TitoTransaction: Send + Sync {
 
     async fn get<K: AsRef<[u8]> + Send>(&self, key: K) -> Result<Option<TitoValue>, TitoError>;
 
+    /// Read full keys under one application-private prefix in this transaction.
+    /// Returns one answer per key in request order, including duplicates and misses.
+    /// This is a snapshot read. Competing changes must write the same conflict key.
+    async fn get_exact_batch(
+        &self,
+        prefix: &[u8],
+        keys: &[TitoKey],
+    ) -> Result<Vec<Option<TitoValue>>, TitoError>;
+
     async fn get_keys<K: AsRef<[u8]> + Send>(
         &self,
         keys: Vec<K>,
@@ -122,6 +131,8 @@ pub trait TitoTransaction: Send + Sync {
 
     async fn commit(self) -> Result<(), TitoError>;
     async fn rollback(self) -> Result<(), TitoError>;
+
+    fn note_queue_wake(&self, _queue: &str, _partition: u32) {}
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -143,6 +154,13 @@ pub enum TitoIndexValue {
 pub enum TitoIndexField {
     Text(String),
     Number(i64),
+}
+
+/// The key encoding has no type tags. Covered seeks use the index declaration's field types.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TitoIndexFieldType {
+    Text,
+    Number,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

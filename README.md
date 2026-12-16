@@ -224,6 +224,22 @@ Tito checks what it decodes: a record's id equals the id asked, or the id in its
 which means the record it holds makes that exact entry under its own declarations. A failure is
 `TitoError::DeserializationFailed` or `TitoError::IndexError` naming the key; nothing is skipped.
 
+### Exact reads of private keys
+
+Use `tito::types::TitoTransaction` for private storage maintained alongside a model. Call
+`tx.get_exact_batch(b"private:jobs:status:", &keys)` with complete keys inside that prefix.
+Each application prefix starts with `private:`, names a namespace and ends with `:`. The
+`private:pending:` and `private:owner:` namespaces belong to the queue named `private`.
+The caller owns the schema, access checks and lifecycle of its private rows.
+
+The result has one `Option<Vec<u8>>` per requested key in input order. An empty request
+does no work, a single key uses a point read, and repeated keys share a read. The limits
+are `MAX_EXACT_BATCH_KEYS` (1,024 keys) and `MAX_EXACT_BATCH_BYTES` (4 MiB of requested keys
+plus returned values). Each occurrence counts toward both limits. A miss returns `None`.
+An empty stored value returns `Some(Vec::new())`. Exceeding a limit fails the entire read.
+The transaction sees its own changes. An exact read adds no guard. Every competing change
+must write or delete the same status key for a stale decision to conflict at commit.
+
 ## Row storage and projected reads
 
 ```rust
@@ -361,6 +377,29 @@ let page = users
 - `execute*(None)` runs in a transaction of its own and `execute*(Some(&tx))` in the caller's. Inside a batch the same
   pages are notes: `read`, `read_part::<P>` and `read_ids`.
 - Order, limits, cursors and has-more come from the keys. Index pages add no guard.
+
+For a forward seek on a nonunique index, `first_tuple` reads one key and returns the matched
+fields after the equality prefix, without the trailing record id. Supply the declared types
+of all remaining fields, since the storage encoding has no type tags. To read the next distinct
+tuple, exclude the whole match. Each seek reads at most one key regardless of group size.
+
+```rust
+use tito::{TitoIndexBound, TitoIndexField, TitoIndexFieldType};
+
+let mut query = users.query_by_index("user-by-org-and-group");
+query.value(TitoIndexField::Text(org_id.clone()));
+if let Some(group) = query.first_tuple(&[TitoIndexFieldType::Text], &tx).await? {
+    query.lower(TitoIndexBound::Excluded(group));
+    let next = query.first_tuple(&[TitoIndexFieldType::Text], &tx).await?;
+}
+```
+
+For forward pages of a nonunique index, `query.limit(Some(n)).tuple_page(&types, &tx)`
+reads up to `n + 1` keys without their stored values. Choose a limit from 1 to 1024.
+Each item is a pair of the matched fields after the equality prefix and the trailing
+record ID. Use an empty type list when the prefix covers every declared field.
+The cursor works with ordinary pages of the same query. Hydrate and guard primary
+records separately when the operation needs their current contents.
 
 `model.scan_records(limit, cursor, &tx)` pages every record of the model in key order, for rebuilds and refills; a
 limit of zero is refused.
@@ -546,6 +585,15 @@ acknowledgement then finds no pending row and changes nothing, while a `Reschedu
 returned after an in-transaction acknowledgement writes no successor. `ack_in_tx` refuses an event
 without a pending key, a key outside the pending rows of its queue, and a pending row of another
 event.
+
+For claims and operator decisions, `queue.load_pending_in_tx::<Payload>(&storage_key, &event_id, &tx)`
+loads the exact stored invocation, using the pending key from delivery or a trusted owner scan.
+It checks the queue, logical id, partition and timestamp and binds the key to the returned event.
+A consumed or moved invocation returns `None`. A successful load writes back the original bytes
+on that same key, so a concurrent claim, acknowledgement or move conflicts at commit. It leaves
+the owner index and enqueue version intact. Recheck the returned owner, partition key, payload,
+authority and expected claim on every attempt. To consume the invocation, require
+`ack_in_tx` to succeed in the same transaction as the decision.
 
 Each event's own timestamp determines when it becomes runnable. Tito indexes that timestamp but never chooses or
 changes it. A domain that needs another invocation supplies a replacement event carrying the desired timestamp; Tito

@@ -5,7 +5,8 @@ use crate::{
     index,
     read::{scan_rows, Found, Noted, Read, Request, ScanRequest},
     types::{
-        Guard, TitoEngine, TitoIndexBound, TitoIndexField, TitoModelConstraints, TitoPaginated,
+        Guard, TitoEngine, TitoIndexBound, TitoIndexField, TitoIndexFieldType,
+        TitoModelConstraints, TitoPaginated, TitoTransaction,
     },
     utils::key_after_bytes,
     TitoModel,
@@ -147,6 +148,85 @@ impl<E: TitoEngine, T: TitoModelConstraints> IndexQueryBuilder<E, T> {
 
     pub fn read_ids(&self) -> Read<TitoPaginated<String>> {
         self.page(|key, value| Ok((index::entry_id::<T>(key, value)?, None)))
+    }
+
+    /// Seek one nonunique index key without fetching its value. Declare every field
+    /// after the equality prefix, excluding the record id. Use the returned tuple
+    /// as an excluded lower bound to skip all other entries in the same group.
+    pub async fn first_tuple(
+        &self,
+        types: &[TitoIndexFieldType],
+        tx: &E::Transaction,
+    ) -> Result<Option<Vec<TitoIndexField>>, TitoError> {
+        if self.descending || types.is_empty() {
+            return Err(TitoError::InvalidInput(
+                "A tuple seek requires a forward query and at least one remaining field".into(),
+            ));
+        }
+        let (range, _) = self.scan()?;
+        if range.start >= range.end {
+            return Ok(None);
+        }
+        let Some(key) = tx.scan_keys(range.start..range.end, 1).await?.pop() else {
+            return Ok(None);
+        };
+        let (tuple, _) = index::matched_tuple(&utf8_key(key)?, &self.index, &self.values, types)?;
+        Ok(Some(tuple))
+    }
+
+    /// Read a forward page of nonunique keys without fetching their values.
+    /// Declare all fields after the equality prefix, excluding the trailing ID.
+    /// A full equality prefix uses an empty type list. Each item contains the
+    /// remaining fields and the ID. Cursors match ordinary forward index pages.
+    pub async fn tuple_page(
+        &self,
+        types: &[TitoIndexFieldType],
+        tx: &E::Transaction,
+    ) -> Result<TitoPaginated<(Vec<TitoIndexField>, String)>, TitoError> {
+        if self.descending || !matches!(self.limit, Some(1..=1024)) {
+            return Err(TitoError::InvalidInput(
+                "A tuple page requires a forward query and a limit from 1 to 1024".into(),
+            ));
+        }
+        if self.values.is_empty() && types.is_empty() {
+            return Err(TitoError::InvalidInput(
+                "A tuple page requires at least one index field".into(),
+            ));
+        }
+        for bound in [&self.lower, &self.upper].into_iter().flatten() {
+            let (TitoIndexBound::Included(fields) | TitoIndexBound::Excluded(fields)) = bound;
+            let shape = types.iter().copied().chain([TitoIndexFieldType::Text]);
+            if fields.len() > types.len() + 1
+                || !fields.iter().zip(shape).all(|(field, expected)| {
+                    matches!(
+                        (field, expected),
+                        (TitoIndexField::Text(_), TitoIndexFieldType::Text)
+                            | (TitoIndexField::Number(_), TitoIndexFieldType::Number)
+                    )
+                })
+            {
+                return Err(TitoError::InvalidInput(
+                    "A tuple bound must match the declared fields and optional trailing ID".into(),
+                ));
+            }
+        }
+        let (range, limit) = self.scan()?;
+        let decode = |key| index::matched_tuple(&utf8_key(key)?, &self.index, &self.values, types);
+        if let Some(cursor) = &self.cursor {
+            decode(decode_cursor(cursor)?)?;
+        }
+        if range.start >= range.end {
+            return Ok(TitoPaginated::new(Vec::new(), None));
+        }
+        let keys = tx.scan_keys(range.start..range.end, range.limit).await?;
+        let more = keys.len() > limit as usize;
+        let cursor = more.then(|| encode_cursor(&keys[limit as usize - 1]));
+        let mut items = Vec::with_capacity(keys.len());
+        for key in keys {
+            items.push(decode(key)?);
+        }
+        items.truncate(limit as usize);
+        Ok(TitoPaginated::new(items, cursor))
     }
 }
 

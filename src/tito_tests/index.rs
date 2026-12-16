@@ -1735,3 +1735,146 @@ async fn rebuild_index_refuses_a_unique_value_two_records_claim() {
     );
     delete_raw(&engine, vec![holder_key, claimant_key]).await;
 }
+
+#[tokio::test]
+async fn covered_tuple_seeks_skip_repeats_and_report_the_matched_multivalue_entry() {
+    use crate::TitoIndexFieldType::{Number, Text};
+
+    let engine = native_engine().await;
+    let items = engine.clone().model::<Item>();
+    let scope = fresh_scope();
+    let first = "a:b\\c";
+    let rows = [
+        Item {
+            tags: vec![first.into(), "z".into()],
+            ..item(&scope, i64::MIN, "a")
+        },
+        Item {
+            tags: vec![first.into()],
+            ..item(&scope, i64::MIN, "b")
+        },
+        item(&scope, i64::MAX, "c"),
+        item(&fresh_scope(), 0, "d"),
+    ];
+    create(&items, &rows).await.unwrap();
+    let tx = engine.begin_transaction().await.unwrap();
+    let mut tags = items.query_by_index(ITEM_BY_TAG);
+    tags.value(text(&scope));
+    for tag in [first, "z"] {
+        let tuple = tags.first_tuple(&[Text], &tx).await.unwrap().unwrap();
+        assert_eq!(tuple, vec![text(tag)]);
+        tags.lower(TitoIndexBound::Excluded(tuple));
+    }
+    assert_eq!(tags.first_tuple(&[Text], &tx).await.unwrap(), None);
+    let mut ranks = rank_query(&items, &scope);
+    for rank in [i64::MIN, i64::MAX] {
+        let tuple = ranks.first_tuple(&[Number], &tx).await.unwrap().unwrap();
+        assert_eq!(tuple, vec![number(rank)]);
+        ranks.lower(TitoIndexBound::Excluded(tuple));
+    }
+    assert_eq!(ranks.first_tuple(&[Number], &tx).await.unwrap(), None);
+    assert!(rank_query(&items, &scope)
+        .first_tuple(&[], &tx)
+        .await
+        .is_err());
+    assert!(rank_query(&items, &scope)
+        .first_tuple(&[Number, Text], &tx)
+        .await
+        .is_err());
+    tx.rollback().await.unwrap();
+}
+
+#[tokio::test]
+async fn tuple_pages_preserve_full_index_cursors_and_tied_ids_without_reading_values() {
+    use crate::TitoIndexFieldType::Number;
+
+    let engine = native_engine().await;
+    let items = engine.clone().model::<Item>();
+    let scope = fresh_scope();
+    let rows = [
+        Item {
+            id: format!("{scope}:a\\x"),
+            ..item(&scope, -1, "a")
+        },
+        Item {
+            id: format!("{scope}:b"),
+            ..item(&scope, -1, "b")
+        },
+        item(&scope, i64::MAX, "c"),
+    ];
+    create(&items, &rows).await.unwrap();
+    let mut query = rank_query(&items, &scope);
+    query.limit(Some(1));
+    let regular = query.execute(None).await.unwrap();
+    assert_eq!(regular.items, rows[..1]);
+    let key = rank_key(&rows[0]);
+    put_raw(&engine, &key, b"invalid full copy".to_vec()).await;
+    let tx = engine.begin_transaction().await.unwrap();
+    assert_index_error(query.execute(Some(&tx)).await, &key);
+    let first = query.tuple_page(&[Number], &tx).await.unwrap();
+    assert_eq!(first.items, [(vec![number(-1)], rows[0].id.clone())]);
+    assert!(first.cursor.is_some());
+    assert_eq!(first.cursor, regular.cursor);
+    query.cursor(first.cursor);
+    let second = query.tuple_page(&[Number], &tx).await.unwrap();
+    assert_eq!(second.items, [(vec![number(-1)], rows[1].id.clone())]);
+    assert_eq!(
+        query.execute(Some(&tx)).await.unwrap().cursor,
+        second.cursor
+    );
+    query.cursor(second.cursor);
+    let last = query.tuple_page(&[Number], &tx).await.unwrap();
+    assert_eq!(last.items, [(vec![number(i64::MAX)], rows[2].id.clone())]);
+    assert!(last.cursor.is_none());
+
+    let mut exact = rank_query(&items, &scope);
+    exact.value(number(-1)).limit(Some(3));
+    exact.upper(TitoIndexBound::Included(vec![text(&rows[0].id)]));
+    let page = exact.tuple_page(&[], &tx).await.unwrap();
+    assert_eq!(page.items, [(vec![], rows[0].id.clone())]);
+    assert!(page.cursor.is_none());
+    tx.rollback().await.unwrap();
+}
+
+#[tokio::test]
+async fn tuple_pages_refuse_unbounded_reads_and_malformed_keys_even_in_lookahead() {
+    use crate::TitoIndexFieldType::Number;
+
+    let engine = native_engine().await;
+    let items = engine.clone().model::<Item>();
+    let scope = fresh_scope();
+    let row = item(&scope, 0, "row");
+    create(&items, &[row]).await.unwrap();
+    let malformed = format!(
+        "index:{ITEM_BY_RANK}:{scope}:{}:bad\\x:",
+        encode_index_integer(1)
+    );
+    put_raw(&engine, &malformed, Vec::new()).await;
+    let tx = engine.begin_transaction().await.unwrap();
+    let mut query = rank_query(&items, &scope);
+    for limit in [None, Some(0), Some(1025)] {
+        query.limit(limit);
+        assert!(matches!(
+            query.tuple_page(&[Number], &tx).await,
+            Err(TitoError::InvalidInput(_))
+        ));
+    }
+    query.limit(Some(1));
+    assert!(matches!(
+        query.tuple_page(&[Number], &tx).await,
+        Err(TitoError::IndexError(_))
+    ));
+    query.upper(TitoIndexBound::Included(vec![number(0)]));
+    assert!(query.tuple_page(&[], &tx).await.is_err());
+    assert!(query.tuple_page(&[Number, Number], &tx).await.is_err());
+    query.upper(TitoIndexBound::Included(vec![number(0), number(0)]));
+    assert!(query.tuple_page(&[Number], &tx).await.is_err());
+    query.upper(TitoIndexBound::Included(vec![number(1)]));
+    query.cursor(Some(crate::base::encode_cursor(malformed.as_bytes())));
+    assert!(query.tuple_page(&[Number], &tx).await.is_err());
+    let mut unique = items.query_by_index(ITEM_BY_CODE);
+    unique.value(text(&scope)).value(text("row")).limit(Some(1));
+    assert!(unique.tuple_page(&[], &tx).await.is_err());
+    assert!(unique.descending().tuple_page(&[], &tx).await.is_err());
+    tx.rollback().await.unwrap();
+}

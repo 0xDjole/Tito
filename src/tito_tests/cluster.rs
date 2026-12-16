@@ -18,6 +18,7 @@ use crate::queue::test_engine::{
 use crate::queue::{
     run_cluster_worker, ClusterPartitionAssignment, ClusterPartitions, ClusterWorkerConfig,
     ClusterWorkerNode, Queue, QueueConfig, QueueEvent, QueueHandlerOutcome, QueueHandlerResult,
+    QueueNotification,
 };
 use crate::TitoError;
 
@@ -90,7 +91,9 @@ fn node_config(node_id: &str) -> ClusterWorkerConfig {
     ClusterWorkerConfig {
         node_id: node_id.to_string(),
         heartbeat_interval: Duration::from_millis(500),
-        poll_interval: Duration::from_millis(50),
+        notification: QueueNotification::Polling {
+            poll_interval: Duration::from_millis(50),
+        },
         handler_timeout: Duration::from_secs(60),
         lease_ttl: Duration::from_secs(3),
         stale_node_ttl: Duration::from_secs(60),
@@ -618,7 +621,9 @@ async fn cluster_worker_runs_a_chain_of_advances_without_waiting_its_poll_interv
         .await
         .unwrap();
     let mut config = node_config("node-a");
-    config.poll_interval = Duration::from_secs(60 * 60);
+    config.notification = QueueNotification::Polling {
+        poll_interval: Duration::from_secs(60 * 60),
+    };
     let handler = {
         let log = log.clone();
         let done = done.clone();
@@ -668,7 +673,9 @@ async fn cluster_worker_sleeps_its_poll_interval_between_passes_whose_events_all
         .await
         .unwrap();
     let mut config = node_config("node-a");
-    config.poll_interval = Duration::from_secs(1);
+    config.notification = QueueNotification::Polling {
+        poll_interval: Duration::from_secs(1),
+    };
     let handler = {
         let log = log.clone();
         move |event: QueueEvent<Work>| -> WorkRun {
@@ -954,7 +961,9 @@ async fn cluster_partition_worker_pulls_the_next_page_without_waiting_for_its_po
             .unwrap();
     }
     let mut config = node_config("node-a");
-    config.poll_interval = Duration::from_secs(60 * 60);
+    config.notification = QueueNotification::Polling {
+        poll_interval: Duration::from_secs(60 * 60),
+    };
     let log = Log::default();
     let (stop_tx, shutdown) = broadcast::channel(1);
     let worker = run_cluster_worker(

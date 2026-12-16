@@ -7,14 +7,16 @@ use chrono::Utc;
 use futures::future::BoxFuture;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::{sleep, timeout};
 
 use super::worker::{
     apply_handler_outcome, execute_handler, handler_outcome_or_log, DEFAULT_HANDLER_TIMEOUT,
 };
-use super::{duration_millis, Queue, QueueEvent, QueueHandlerResult, QueuePullCursor};
+use super::{
+    duration_millis, Queue, QueueEvent, QueueHandlerResult, QueueNotification, QueuePullCursor,
+};
 use crate::key_encoder::encode_index_string;
 use crate::types::{Sealed, TitoEngine, TitoTransaction, PARTITION_DIGITS};
 use crate::utils::sanitize_json_error;
@@ -24,7 +26,7 @@ use crate::TitoError;
 pub struct ClusterWorkerConfig {
     pub node_id: String,
     pub heartbeat_interval: Duration,
-    pub poll_interval: Duration,
+    pub notification: QueueNotification,
     pub handler_timeout: Duration,
     pub lease_ttl: Duration,
     pub stale_node_ttl: Duration,
@@ -35,7 +37,7 @@ impl ClusterWorkerConfig {
         Self {
             node_id: node_id.into(),
             heartbeat_interval: Duration::from_secs(5),
-            poll_interval: Duration::from_millis(500),
+            notification: QueueNotification::default(),
             handler_timeout: DEFAULT_HANDLER_TIMEOUT,
             lease_ttl: Duration::from_secs(30),
             stale_node_ttl: Duration::from_secs(300),
@@ -401,6 +403,46 @@ where
         + Sync
         + 'static,
 {
+    start_cluster_worker(queue, config, handler, shutdown, false)
+}
+
+/// For restartable handlers which checkpoint progress in the database. A
+/// shutdown, rebalance or lease loss cancels the handler without acknowledging
+/// its delivery. Ordinary handlers still drain normally on shutdown.
+pub async fn run_resumable_cluster_worker<E, T, H>(
+    queue: Arc<Queue<E>>,
+    config: ClusterWorkerConfig,
+    handler: H,
+    shutdown: broadcast::Receiver<()>,
+) -> tokio::task::JoinHandle<()>
+where
+    E: TitoEngine + 'static,
+    T: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
+    H: Fn(QueueEvent<T>) -> BoxFuture<'static, QueueHandlerResult<T>>
+        + Clone
+        + Send
+        + Sync
+        + 'static,
+{
+    start_cluster_worker(queue, config, handler, shutdown, true)
+}
+
+fn start_cluster_worker<E, T, H>(
+    queue: Arc<Queue<E>>,
+    config: ClusterWorkerConfig,
+    handler: H,
+    shutdown: broadcast::Receiver<()>,
+    resumable: bool,
+) -> tokio::task::JoinHandle<()>
+where
+    E: TitoEngine + 'static,
+    T: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
+    H: Fn(QueueEvent<T>) -> BoxFuture<'static, QueueHandlerResult<T>>
+        + Clone
+        + Send
+        + Sync
+        + 'static,
+{
     tokio::spawn(async move {
         let stop_after = config.stop_after_millis();
         if stop_after <= 0 {
@@ -411,9 +453,16 @@ where
             return;
         }
         let mut shutdown = shutdown;
+        let mut cluster_rx = tokio::select! {
+            biased;
+            _ = shutdown.recv() => return,
+            rx = config.notification.listen_cluster(queue.config.name()) => rx,
+        };
         let heartbeat = Arc::new(AtomicI64::new(i64::MIN));
         let mut tasks = JoinSet::new();
         let mut workers = BTreeMap::<u32, PartitionWorker>::new();
+        let mut announced_boot = false;
+        let mut prev_held = BTreeSet::<u32>::new();
 
         loop {
             if shutdown_requested(&mut shutdown) {
@@ -436,6 +485,10 @@ where
             };
             match heartbeat_at {
                 Ok(heartbeat_at) => {
+                    if !announced_boot {
+                        announced_boot = true;
+                        config.notification.notify_cluster(queue.config.name());
+                    }
                     let previous = heartbeat.load(Ordering::Acquire);
                     if Utc::now().timestamp_millis().saturating_sub(previous) >= stop_after {
                         for worker in workers.values() {
@@ -451,6 +504,11 @@ where
                     };
                     match step {
                         Ok(partitions) => {
+                            let held_set = partitions.held.iter().copied().collect::<BTreeSet<_>>();
+                            if !prev_held.is_subset(&held_set) {
+                                config.notification.notify_cluster(queue.config.name());
+                            }
+                            prev_held = held_set;
                             let run = partitions
                                 .held
                                 .iter()
@@ -475,6 +533,7 @@ where
                                     stop_rx,
                                     heartbeat.clone(),
                                     stop_after,
+                                    resumable,
                                 ));
                                 workers.insert(partition, PartitionWorker { stop, task });
                             }
@@ -495,7 +554,25 @@ where
             tokio::select! {
                 biased;
                 _ = shutdown.recv() => break,
+                Some(result) = tasks.join_next(), if !tasks.is_empty() => {
+                    if let Err(error) = result {
+                        log::error!(
+                            "A queue partition worker of {} ended abnormally: {error}",
+                            config.node_id
+                        );
+                    }
+                }
+                _ = next_wake(&mut cluster_rx) => {}
                 _ = sleep(config.heartbeat_interval) => {}
+            }
+            if cluster_rx.is_none()
+                && matches!(config.notification, QueueNotification::Notifier { .. })
+            {
+                cluster_rx = tokio::select! {
+                    biased;
+                    _ = shutdown.recv() => break,
+                    rx = config.notification.listen_cluster(queue.config.name()) => rx,
+                };
             }
         }
 
@@ -504,7 +581,10 @@ where
         }
         while tasks.join_next().await.is_some() {}
         match timeout(config.lease_ttl, queue.leave_cluster(&config)).await {
-            Ok(Ok(())) => {}
+            Ok(Ok(())) => {
+                config.notification.notify_cluster(queue.config.name());
+                tokio::task::yield_now().await;
+            }
             Ok(Err(error)) => {
                 log::error!(
                     "Leaving the queue cluster failed for {}: {error}",
@@ -523,6 +603,18 @@ struct PartitionWorker {
     task: AbortHandle,
 }
 
+async fn next_wake(rx: &mut Option<mpsc::Receiver<()>>) {
+    match rx.as_mut() {
+        Some(receiver) => {
+            if receiver.recv().await.is_none() {
+                *rx = None;
+                std::future::pending::<()>().await;
+            }
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
 async fn run_partition_worker<E, T, H>(
     queue: Arc<Queue<E>>,
     config: ClusterWorkerConfig,
@@ -531,6 +623,7 @@ async fn run_partition_worker<E, T, H>(
     mut stop: watch::Receiver<bool>,
     heartbeat: Arc<AtomicI64>,
     stop_after: i64,
+    resumable: bool,
 ) where
     E: TitoEngine + 'static,
     T: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
@@ -540,6 +633,12 @@ async fn run_partition_worker<E, T, H>(
         + Sync
         + 'static,
 {
+    let mut rx = tokio::select! {
+        biased;
+        _ = stop.changed() => return,
+        rx = config.notification.listen(queue.config.name(), partition) => rx,
+    };
+    let base_interval = config.notification.interval();
     let mut cursor: Option<QueuePullCursor> = None;
     let mut finished_in_pass = false;
 
@@ -554,36 +653,69 @@ async fn run_partition_worker<E, T, H>(
             pull = queue.pull::<T>(partition, cursor.clone(), 50) => pull,
         };
 
-        if let Ok(page) = pull {
-            cursor = page.next_cursor;
-            for (storage_key, event) in page.events {
-                if !partition_still_held(&stop, &heartbeat, stop_after) {
-                    return;
-                }
-                let execution = execute_handler(
-                    &handler,
-                    &storage_key,
-                    event.clone(),
-                    config.handler_timeout,
-                )
-                .await;
-                if let Some(outcome) =
-                    handler_outcome_or_log(execution, &event, config.handler_timeout)
-                {
-                    if apply_handler_outcome(&queue, &storage_key, &event, outcome).await {
-                        finished_in_pass = true;
+        let wait = match pull {
+            Ok(page) => {
+                cursor = page.next_cursor;
+                let next_due_at = page.next_due_at;
+                for (storage_key, event) in page.events {
+                    if !partition_still_held(&stop, &heartbeat, stop_after) {
+                        return;
+                    }
+                    let handler_run = execute_handler(
+                        &handler,
+                        &storage_key,
+                        event.clone(),
+                        config.handler_timeout,
+                    );
+                    let execution = if resumable {
+                        tokio::select! {
+                            biased;
+                            _ = async {
+                                while partition_still_held(&stop, &heartbeat, stop_after) {
+                                    tokio::select! {
+                                        _ = stop.changed() => break,
+                                        _ = sleep(config.heartbeat_interval) => {}
+                                    }
+                                }
+                            } => return,
+                            result = handler_run => result,
+                        }
+                    } else {
+                        handler_run.await
+                    };
+                    if let Some(outcome) =
+                        handler_outcome_or_log(execution, &event, config.handler_timeout)
+                    {
+                        if apply_handler_outcome(&queue, &storage_key, &event, outcome).await {
+                            finished_in_pass = true;
+                        }
                     }
                 }
+                if cursor.is_some() || std::mem::take(&mut finished_in_pass) {
+                    continue;
+                }
+                next_due_at.map_or(base_interval, |due| {
+                    Duration::from_millis(
+                        due.saturating_sub(Utc::now().timestamp_millis()).max(1) as u64,
+                    )
+                    .min(base_interval)
+                })
             }
-            if cursor.is_some() || std::mem::take(&mut finished_in_pass) {
-                continue;
-            }
-        }
+            Err(_) => base_interval,
+        };
 
         tokio::select! {
             biased;
             _ = stop.changed() => return,
-            _ = sleep(config.poll_interval) => {}
+            _ = next_wake(&mut rx) => {}
+            _ = sleep(wait) => {}
+        }
+        if rx.is_none() && matches!(config.notification, QueueNotification::Notifier { .. }) {
+            rx = tokio::select! {
+                biased;
+                _ = stop.changed() => return,
+                rx = config.notification.listen(queue.config.name(), partition) => rx,
+            };
         }
     }
 }

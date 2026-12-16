@@ -238,3 +238,94 @@ async fn named_queue_cluster_steps_are_independent() {
         .held
         .is_empty());
 }
+
+#[tokio::test]
+async fn guarded_pending_load_rebinds_only_the_exact_invocation_and_fences_replacement() {
+    let engine = native_engine().await;
+    let queue = named(&engine, &unique_queue_name("build"));
+    let other = named(&engine, &unique_queue_name("other"));
+    let owner = QueueOwner::new("space", "one").unwrap();
+    let event = QueueEvent::new("slot:1", Value::from("stored"), 10).with_owner(owner.clone());
+    queue.publish(event.clone()).await.unwrap();
+    let (key, scanned) = queue
+        .scan_by_owner::<Value>(&owner, None, 1)
+        .await
+        .unwrap()
+        .events
+        .pop()
+        .unwrap();
+    assert!(scanned.pending_key.is_none());
+    let stored = get_raw(&engine, &key).await.unwrap();
+    let corrupt = engine.begin_transaction().await.unwrap();
+    corrupt
+        .put(&key, serde_json::to_vec(&event.rescheduled(99)).unwrap())
+        .await
+        .unwrap();
+    assert!(matches!(
+        queue
+            .load_pending_in_tx::<Value>(&key, &event.id, &corrupt)
+            .await,
+        Err(TitoError::DeserializationFailed(_))
+    ));
+    corrupt.rollback().await.unwrap();
+    let claim = engine.begin_transaction().await.unwrap();
+    assert!(other
+        .load_pending_in_tx::<Value>(&key, &event.id, &claim)
+        .await
+        .is_err());
+    assert!(queue
+        .load_pending_in_tx::<Value>(&key, "other", &claim)
+        .await
+        .is_err());
+    let current = queue
+        .load_pending_in_tx::<Value>(&key, &event.id, &claim)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.pending_key.as_ref(), Some(&key));
+    assert_eq!(current.owner.as_ref(), Some(&owner));
+    assert_eq!(current.payload, event.payload);
+    claim.commit().await.unwrap();
+    assert_eq!(get_raw(&engine, &key).await.unwrap(), stored);
+
+    let stale = engine.begin_transaction().await.unwrap();
+    queue
+        .load_pending_in_tx::<Value>(&key, &event.id, &stale)
+        .await
+        .unwrap()
+        .unwrap();
+    queue.reschedule(&key, event.rescheduled(30)).await.unwrap();
+    assert!(matches!(
+        stale.clone().commit().await,
+        Err(TitoError::Retryable(_))
+    ));
+    stale.rollback().await.unwrap();
+    let (replacement, _) = queue
+        .scan_by_owner::<Value>(&owner, None, 1)
+        .await
+        .unwrap()
+        .events
+        .pop()
+        .unwrap();
+    let tx = engine.begin_transaction().await.unwrap();
+    assert!(queue
+        .load_pending_in_tx::<Value>(&key, &event.id, &tx)
+        .await
+        .unwrap()
+        .is_none());
+    let live = queue
+        .load_pending_in_tx::<Value>(&replacement, &event.id, &tx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(live.timestamp, 30);
+    assert!(queue.ack_in_tx(&live, &tx).await.unwrap());
+    tx.commit().await.unwrap();
+    assert!(queue
+        .scan_by_owner::<Value>(&owner, None, 1)
+        .await
+        .unwrap()
+        .events
+        .is_empty());
+    assert!(get_raw(&engine, &replacement).await.is_none());
+}

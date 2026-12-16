@@ -1,4 +1,8 @@
+use std::sync::Arc;
+use std::time::Duration;
+
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use tokio::sync::mpsc;
 
 use crate::TitoError;
 
@@ -80,10 +84,92 @@ pub struct QueuePullCursor {
     pub(crate) enqueue_horizon: u64,
 }
 
+#[async_trait::async_trait]
+pub trait QueueNotifier: Send + Sync {
+    fn notify(&self, queue: &str, partition: u32);
+    async fn listen(&self, queue: &str, partition: u32) -> Option<mpsc::Receiver<()>>;
+    fn notify_cluster(&self, queue: &str);
+    async fn listen_cluster(&self, queue: &str) -> Option<mpsc::Receiver<()>>;
+}
+
+#[derive(Clone)]
+pub enum QueueNotification {
+    Polling {
+        poll_interval: Duration,
+    },
+    Notifier {
+        notifier: Arc<dyn QueueNotifier>,
+        fallback_interval: Duration,
+    },
+}
+
+impl Default for QueueNotification {
+    fn default() -> Self {
+        Self::Polling {
+            poll_interval: Duration::from_millis(500),
+        }
+    }
+}
+
+impl std::fmt::Debug for QueueNotification {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Polling { poll_interval } => f
+                .debug_struct("Polling")
+                .field("poll_interval", poll_interval)
+                .finish(),
+            Self::Notifier {
+                fallback_interval, ..
+            } => f
+                .debug_struct("Notifier")
+                .field("fallback_interval", fallback_interval)
+                .finish(),
+        }
+    }
+}
+
+impl QueueNotification {
+    pub fn interval(&self) -> Duration {
+        match self {
+            Self::Polling { poll_interval } => *poll_interval,
+            Self::Notifier {
+                fallback_interval, ..
+            } => *fallback_interval,
+        }
+    }
+
+    pub fn notify(&self, queue: &str, partition: u32) {
+        if let Self::Notifier { notifier, .. } = self {
+            notifier.notify(queue, partition);
+        }
+    }
+
+    pub async fn listen(&self, queue: &str, partition: u32) -> Option<mpsc::Receiver<()>> {
+        match self {
+            Self::Polling { .. } => None,
+            Self::Notifier { notifier, .. } => notifier.listen(queue, partition).await,
+        }
+    }
+
+    pub fn notify_cluster(&self, queue: &str) {
+        if let Self::Notifier { notifier, .. } = self {
+            notifier.notify_cluster(queue);
+        }
+    }
+
+    pub async fn listen_cluster(&self, queue: &str) -> Option<mpsc::Receiver<()>> {
+        match self {
+            Self::Polling { .. } => None,
+            Self::Notifier { notifier, .. } => notifier.listen_cluster(queue).await,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct QueuePullPage<T> {
     pub events: Vec<(String, QueueEvent<T>)>,
     pub next_cursor: Option<QueuePullCursor>,
+    pub next_due_at: Option<i64>,
 }
 
 impl<T: Serialize + DeserializeOwned + Clone + Send + Sync + 'static> QueueEvent<T> {

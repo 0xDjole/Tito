@@ -16,7 +16,7 @@ use crate::queue::test_engine::{
 };
 use crate::queue::{
     run_cluster_worker, ClusterWorkerConfig, Queue, QueueConfig, QueueEvent, QueueHandlerOutcome,
-    QueueHandlerResult, QueueOwner,
+    QueueHandlerResult, QueueNotification, QueueOwner,
 };
 use crate::types::{TitoEngine, TitoTransaction, PARTITION_DIGITS};
 use crate::{encode_index_integer, queue_partition_for_key, TitoError};
@@ -87,7 +87,9 @@ fn worker_config(node_id: &str) -> ClusterWorkerConfig {
     ClusterWorkerConfig {
         node_id: node_id.to_string(),
         heartbeat_interval: Duration::from_millis(500),
-        poll_interval: Duration::from_millis(50),
+        notification: QueueNotification::Polling {
+            poll_interval: Duration::from_millis(50),
+        },
         handler_timeout: Duration::from_secs(60),
         lease_ttl: Duration::from_secs(10),
         stale_node_ttl: Duration::from_secs(60),
@@ -612,6 +614,41 @@ async fn queue_negative_due_bucket_preserves_the_frozen_enqueue_horizon() {
     assert_eq!(remaining, ["later"]);
     let wrapped = queue.pull::<Payload>(0, None, 1).await.unwrap();
     assert_eq!(wrapped.events[0].1, successor);
+}
+
+#[tokio::test]
+async fn resumable_worker_shutdown_interrupts_the_handler_and_preserves_its_delivery() {
+    let engine = native_engine().await;
+    let queue = Arc::new(named_queue(&engine, 1));
+    queue
+        .publish(queue_event(
+            "resumable",
+            "entry:resume",
+            Utc::now().timestamp_millis() - 1000,
+        ))
+        .await
+        .unwrap();
+    let before = only_pending(&queue).await;
+    let called = Arc::new(Notify::new());
+    let started = called.clone();
+    let (shutdown, receiver) = broadcast::channel(1);
+    let worker = crate::run_resumable_cluster_worker(
+        queue.clone(),
+        worker_config("resumable"),
+        move |_: QueueEvent<Payload>| -> PayloadRun {
+            started.notify_one();
+            Box::pin(std::future::pending())
+        },
+        receiver,
+    )
+    .await;
+    timeout(Duration::from_secs(30), called.notified())
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(5), stop_worker(shutdown, worker))
+        .await
+        .unwrap();
+    assert_eq!(only_pending(&queue).await, before);
 }
 
 #[tokio::test]
