@@ -4,7 +4,7 @@ use crate::index::RememberedEntry;
 use crate::types::{Guard, TitoKvPair};
 use async_trait::async_trait;
 use serde_json::Value;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -63,11 +63,53 @@ impl<T> Found<T> {
     }
 }
 
-type Answer<T> = Arc<dyn Fn(Rows) -> Result<Found<T>, TitoError> + Send + Sync>;
+pub(crate) type Primaries = HashMap<Vec<u8>, Vec<u8>>;
+
+#[derive(Clone)]
+pub(crate) enum Lookup {
+    Unique(String),
+    Page(usize),
+}
+
+#[derive(Clone)]
+struct IndexRead {
+    lookup: Lookup,
+    storage_key: fn(&str) -> Vec<u8>,
+}
+
+impl IndexRead {
+    fn collect(&self, rows: &Rows, keys: &mut Vec<Vec<u8>>) -> Result<(), TitoError> {
+        let mut add = |key: &str, value: &[u8], unique| -> Result<(), TitoError> {
+            if let Some(id) = crate::index::primary_id(key, value, unique)? {
+                keys.push((self.storage_key)(&id));
+            }
+            Ok(())
+        };
+        match (&self.lookup, rows) {
+            (Lookup::Unique(key), Rows::Keys(values)) => {
+                if let Some(Some(value)) = values.first() {
+                    add(key, value, true)?;
+                }
+            }
+            (Lookup::Page(limit), Rows::Scan(pairs)) => {
+                for (key, value) in pairs.iter().take(*limit) {
+                    let key = std::str::from_utf8(key)
+                        .map_err(|_| TitoError::IndexError("Invalid index key".into()))?;
+                    add(key, value, false)?;
+                }
+            }
+            _ => return Err(TitoError::Internal("Mismatched index request".into())),
+        }
+        Ok(())
+    }
+}
+
+type Answer<T> = Arc<dyn Fn(Rows, &Primaries) -> Result<Found<T>, TitoError> + Send + Sync>;
 
 pub struct Read<T> {
     request: Request,
     guard: Guard,
+    index: Option<IndexRead>,
     answer: Answer<T>,
 }
 
@@ -76,6 +118,7 @@ impl<T> Clone for Read<T> {
         Self {
             request: self.request.clone(),
             guard: self.guard,
+            index: self.index.clone(),
             answer: self.answer.clone(),
         }
     }
@@ -90,6 +133,24 @@ impl<T: Send + 'static> Read<T> {
         Self {
             request,
             guard,
+            index: None,
+            answer: Arc::new(move |rows, _| answer(rows)),
+        }
+    }
+
+    pub(crate) fn indexed<M: crate::types::TitoModelConstraints>(
+        request: Request,
+        guard: Guard,
+        lookup: Option<Lookup>,
+        answer: impl Fn(Rows, &Primaries) -> Result<Found<T>, TitoError> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            request,
+            guard,
+            index: lookup.map(|lookup| IndexRead {
+                lookup,
+                storage_key: crate::base::storage_key::<M>,
+            }),
             answer: Arc::new(answer),
         }
     }
@@ -121,23 +182,28 @@ impl<T: Send + 'static> Read<T> {
         let start = all.len();
         all.extend(keys);
         let answer = self.answer;
-        Read::new(Request::Keys(all), self.guard, move |rows| {
-            let mut values = key_rows(rows)?;
-            if values.len() != start + count {
-                return Err(TitoError::Internal("Incomplete private key batch".into()));
-            }
-            let extra = values.split_off(start);
-            let mut budget = remaining;
-            for value in extra.iter().flatten() {
-                crate::exact::charge(&mut budget, value.len())?;
-            }
-            let body = answer(Rows::Keys(values))?;
-            Ok(Found {
-                value: (body.value, extra),
-                records: body.records,
-                guarded: body.guarded,
-            })
-        })
+        Read {
+            request: Request::Keys(all),
+            guard: self.guard,
+            index: self.index,
+            answer: Arc::new(move |rows, primaries| {
+                let mut values = key_rows(rows)?;
+                if values.len() != start + count {
+                    return Err(TitoError::Internal("Incomplete private key batch".into()));
+                }
+                let extra = values.split_off(start);
+                let mut budget = remaining;
+                for value in extra.iter().flatten() {
+                    crate::exact::charge(&mut budget, value.len())?;
+                }
+                let body = answer(Rows::Keys(values), primaries)?;
+                Ok(Found {
+                    value: (body.value, extra),
+                    records: body.records,
+                    guarded: body.guarded,
+                })
+            }),
+        }
     }
 
     pub fn map<U: Send + 'static>(
@@ -145,14 +211,19 @@ impl<T: Send + 'static> Read<T> {
         convert: impl Fn(T) -> Result<U, TitoError> + Send + Sync + 'static,
     ) -> Read<U> {
         let answer = self.answer;
-        Read::new(self.request, self.guard, move |rows| {
-            let found = answer(rows)?;
-            Ok(Found {
-                value: convert(found.value)?,
-                records: found.records,
-                guarded: found.guarded,
-            })
-        })
+        Read {
+            request: self.request,
+            guard: self.guard,
+            index: self.index,
+            answer: Arc::new(move |rows, primaries| {
+                let found = answer(rows, primaries)?;
+                Ok(Found {
+                    value: convert(found.value)?,
+                    records: found.records,
+                    guarded: found.guarded,
+                })
+            }),
+        }
     }
 }
 
@@ -195,6 +266,7 @@ pub(crate) fn field_rows(rows: Rows) -> Result<Vec<Option<Vec<Option<Value>>>>, 
 #[derive(Default)]
 pub struct BatchRequests {
     requests: Vec<Request>,
+    indexed: Vec<(usize, IndexRead)>,
 }
 
 impl BatchRequests {
@@ -205,6 +277,7 @@ impl BatchRequests {
 
 pub struct BatchAnswers {
     rows: VecDeque<Rows>,
+    primaries: Primaries,
 }
 
 impl BatchAnswers {
@@ -234,7 +307,30 @@ impl TiKVTransaction {
         let mut requests = BatchRequests::default();
         batch.requests(&mut requests);
         let rows = self.fetch(requests.requests).await?;
-        let mut answers = BatchAnswers { rows: rows.into() };
+        let mut keys = Vec::new();
+        for (position, index) in requests.indexed {
+            index.collect(&rows[position], &mut keys)?;
+        }
+        let mut primaries = Primaries::new();
+        if !keys.is_empty() {
+            keys.sort_unstable();
+            keys.dedup();
+            let mut fetched = self.fetch(vec![Request::Keys(keys.clone())]).await?;
+            let values = key_rows(
+                fetched
+                    .pop()
+                    .ok_or_else(|| TitoError::Internal("Missing index batch".into()))?,
+            )?;
+            for (key, value) in keys.into_iter().zip(values) {
+                if let Some(bytes) = value {
+                    primaries.insert(key, bytes);
+                }
+            }
+        }
+        let mut answers = BatchAnswers {
+            rows: rows.into(),
+            primaries,
+        };
         batch.answer(&mut answers, self).await
     }
 }
@@ -245,6 +341,11 @@ impl<T: Send + 'static> Batch for Read<T> {
     type Error = TitoError;
 
     fn requests(&self, requests: &mut BatchRequests) {
+        if let Some(index) = &self.index {
+            requests
+                .indexed
+                .push((requests.requests.len(), index.clone()));
+        }
         requests.push(self.request.clone());
     }
 
@@ -254,7 +355,7 @@ impl<T: Send + 'static> Batch for Read<T> {
         tx: &TiKVTransaction,
     ) -> Result<T, TitoError> {
         let rows = answers.next()?;
-        let found = (self.answer)(rows)?;
+        let found = (self.answer)(rows, &answers.primaries)?;
         tx.remember(found.records, found.guarded, self.guard).await;
         Ok(found.value)
     }

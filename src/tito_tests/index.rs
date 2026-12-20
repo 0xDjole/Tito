@@ -1053,7 +1053,10 @@ async fn execute_reads_full_entries_execute_part_reads_part_entries_and_execute_
         keys_only.execute_ids(None).await.unwrap().items,
         vec![record.id.clone()]
     );
-    assert_index_error(keys_only.execute(None).await, &tag_key(&record, "blue"));
+    assert_eq!(
+        keys_only.execute(None).await.unwrap().items,
+        vec![record.clone()]
+    );
     assert_index_error(
         keys_only.execute_part::<ItemSummary>(None).await,
         &tag_key(&record, "blue"),
@@ -1072,6 +1075,7 @@ async fn execute_reads_full_entries_execute_part_reads_part_entries_and_execute_
     );
 
     delete_raw(&engine, vec![record_key(&record)]).await;
+    assert_index_error(keys_only.execute(None).await, &tag_key(&record, "blue"));
     assert_eq!(
         full.execute(None).await.unwrap().items,
         vec![record.clone()]

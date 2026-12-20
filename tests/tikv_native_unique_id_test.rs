@@ -232,10 +232,14 @@ async fn native_an_id_only_unique_entry_holds_the_record_id_and_concurrent_claim
             async move { tx.batch_get(note).await }
         })
         .await;
-    assert!(
-        matches!(&whole, Err(TitoError::IndexError(message)) if message.contains("holds only a record id")),
-        "An id-only entry holds no record to read whole: {whole:?}"
-    );
+    assert_eq!(whole.unwrap(), Some(first.clone()));
+    let page = domains
+        .query_by_index(BY_DOMAIN)
+        .value(TitoIndexField::Text(scope.clone()))
+        .execute(None)
+        .await
+        .unwrap();
+    assert_eq!(page.items, vec![first.clone()]);
     let ids = domains
         .query_by_index(BY_DOMAIN)
         .value(TitoIndexField::Text(scope.clone()))

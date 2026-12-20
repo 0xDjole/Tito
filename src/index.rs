@@ -321,6 +321,43 @@ pub(crate) fn matched_tuple(
     Ok((tuple, id))
 }
 
+pub(crate) fn primary_id(
+    key: &str,
+    value: &[u8],
+    unique: bool,
+) -> Result<Option<String>, TitoError> {
+    match stored(key, value)? {
+        Stored::KeysOnly if !unique => Ok(Some(key_id(key))),
+        Stored::Id(bytes) => stored_id(key, bytes).map(Some),
+        _ => Ok(None),
+    }
+}
+
+pub(crate) fn record<T: crate::types::TitoModelConstraints>(
+    key: &str,
+    value: &[u8],
+    unique: bool,
+    primaries: &crate::read::Primaries,
+) -> Result<T, TitoError> {
+    let Some(id) = primary_id(key, value, unique)? else {
+        return copied_record(key, value, unique);
+    };
+    let bytes = primaries
+        .get(&crate::base::storage_key::<T>(&id))
+        .ok_or_else(|| TitoError::IndexError(format!("Index key '{key}' has no primary record")))?;
+    let record = crate::base::stored_record::<T>(key, &id, bytes)?;
+    if !entries(&record)?.iter().any(|entry| {
+        entry.key == key
+            && entry.value == TitoIndexValue::KeysOnly
+            && entry.unique != value.is_empty()
+    }) {
+        return Err(TitoError::IndexError(format!(
+            "Primary record disagrees with index key '{key}'"
+        )));
+    }
+    Ok(record)
+}
+
 pub(crate) fn full_copy<T: TitoModelTrait + DeserializeOwned>(
     key: &str,
     value: &[u8],

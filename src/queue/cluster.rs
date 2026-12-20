@@ -696,7 +696,7 @@ async fn run_partition_worker<E, T, H>(
                 }
                 next_due_at.map_or(base_interval, |due| {
                     Duration::from_millis(
-                        due.saturating_sub(Utc::now().timestamp_millis()).max(1) as u64,
+                        due.saturating_sub(Utc::now().timestamp_millis()).max(1) as u64
                     )
                     .min(base_interval)
                 })

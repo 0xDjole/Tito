@@ -214,7 +214,11 @@ impl TitoTransaction for PullSpyTx {
         range: Range<K>,
         limit: u32,
     ) -> Result<Vec<TitoKvPair>, TitoError> {
-        if range.start.as_ref().starts_with(self.pending_prefix.as_bytes()) {
+        if range
+            .start
+            .as_ref()
+            .starts_with(self.pending_prefix.as_bytes())
+        {
             self.initial_pulls.fetch_add(1, Ordering::SeqCst);
             if self.armed.load(Ordering::Acquire) {
                 let mut slot = self.first_wake_pull_at.lock().unwrap();
@@ -313,7 +317,11 @@ async fn stop_worker(shutdown: broadcast::Sender<()>, worker: JoinHandle<()>) {
         .expect("worker exits cleanly");
 }
 
-async fn holder_of(engine: &TiKVBackend, queue: &Queue<TiKVBackend>, partition: u32) -> Option<String> {
+async fn holder_of(
+    engine: &TiKVBackend,
+    queue: &Queue<TiKVBackend>,
+    partition: u32,
+) -> Option<String> {
     let key = queue.partition_key(partition);
     let bytes = engine
         .transaction(|tx| {
@@ -480,8 +488,11 @@ async fn post_commit_notifier_strictness_deduplication_and_failure_silence() {
             async move {
                 let attempt = attempts.fetch_add(1, Ordering::AcqRel) + 1;
                 let _ = tx.get(conflict_key.as_bytes()).await?;
-                tx.put(conflict_key.as_bytes(), format!("attempt-{attempt}").as_bytes())
-                    .await?;
+                tx.put(
+                    conflict_key.as_bytes(),
+                    format!("attempt-{attempt}").as_bytes(),
+                )
+                .await?;
                 queue
                     .publish_in_tx(queue_event("retry-1", p0_key_a, 0), &tx)
                     .await?;
@@ -561,10 +572,7 @@ async fn partition_worker_doorbell_wakes_and_processes_event_below_latency_budge
         spy_engine.clone(),
         QueueConfig::new(1).with_name(&queue_name).unwrap(),
     ));
-    let publish_queue = Queue::new(
-        engine,
-        QueueConfig::new(1).with_name(&queue_name).unwrap(),
-    );
+    let publish_queue = Queue::new(engine, QueueConfig::new(1).with_name(&queue_name).unwrap());
 
     let handled_at = Arc::new(Mutex::new(None::<Instant>));
     let handled_notify = Arc::new(Notify::new());
@@ -706,7 +714,10 @@ async fn queue_pull_next_due_at_and_index_integer_roundtrip() {
     assert!(page1.next_cursor.is_some());
     assert_eq!(page1.next_due_at, None);
 
-    let page2 = queue.pull::<Payload>(0, page1.next_cursor, 10).await.unwrap();
+    let page2 = queue
+        .pull::<Payload>(0, page1.next_cursor, 10)
+        .await
+        .unwrap();
     assert_eq!(page2.events.len(), 2);
     assert!(page2.next_cursor.is_none());
     assert_eq!(page2.next_due_at, Some(future_early));
@@ -753,10 +764,7 @@ async fn partition_worker_next_due_at_fires_future_job_on_time() {
         spy_engine.clone(),
         QueueConfig::new(1).with_name(&queue_name).unwrap(),
     ));
-    let publish_queue = Queue::new(
-        engine,
-        QueueConfig::new(1).with_name(&queue_name).unwrap(),
-    );
+    let publish_queue = Queue::new(engine, QueueConfig::new(1).with_name(&queue_name).unwrap());
 
     let handled_at = Arc::new(Mutex::new(None::<Instant>));
     let handled_notify = Arc::new(Notify::new());

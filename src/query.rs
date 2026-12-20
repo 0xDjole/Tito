@@ -106,48 +106,61 @@ impl<E: TitoEngine, T: TitoModelConstraints> IndexQueryBuilder<E, T> {
 
     fn page<P: Send + 'static>(
         &self,
-        decode: impl Fn(&str, &[u8]) -> Result<(P, Option<Noted>), TitoError> + Send + Sync + 'static,
+        records: bool,
+        decode: impl Fn(&str, &[u8], &crate::read::Primaries) -> Result<(P, Option<Noted>), TitoError>
+            + Send
+            + Sync
+            + 'static,
     ) -> Read<TitoPaginated<P>> {
         let (request, limit) = match self.scan() {
             Ok(scan) => scan,
             Err(error) => return Read::refused(error),
         };
-        Read::new(Request::Scan(request), Guard::None, move |rows| {
-            let mut rows = scan_rows(rows)?;
-            let more = rows.len() > limit as usize;
-            rows.truncate(limit as usize);
-            let cursor = match rows.last() {
-                Some((key, _)) if more => Some(encode_cursor(key)),
-                _ => None,
-            };
-            let mut found = Found::records(
-                TitoPaginated::new(Vec::with_capacity(rows.len()), cursor),
-                Vec::new(),
-            );
-            for (key, value) in rows {
-                let key = utf8_key(key)?;
-                let (item, record) = decode(key.as_str(), value.as_slice())?;
-                found.value.items.push(item);
-                found.records.extend(record);
-            }
-            Ok(found)
-        })
+        Read::indexed::<T>(
+            Request::Scan(request),
+            Guard::None,
+            records.then_some(crate::read::Lookup::Page(limit as usize)),
+            move |rows, primaries| {
+                let mut rows = scan_rows(rows)?;
+                let more = rows.len() > limit as usize;
+                rows.truncate(limit as usize);
+                let cursor = match rows.last() {
+                    Some((key, _)) if more => Some(encode_cursor(key)),
+                    _ => None,
+                };
+                let mut found = Found::records(
+                    TitoPaginated::new(Vec::with_capacity(rows.len()), cursor),
+                    Vec::new(),
+                );
+                for (key, value) in rows {
+                    let key = utf8_key(key)?;
+                    let (item, record) = decode(key.as_str(), value.as_slice(), primaries)?;
+                    found.value.items.push(item);
+                    found.records.extend(record);
+                }
+                Ok(found)
+            },
+        )
     }
 
     pub fn read(&self) -> Read<TitoPaginated<T>> {
-        self.page(|key, value| {
-            let record = index::full_copy::<T>(key, value)?;
+        self.page(true, |key, value, primaries| {
+            let record = index::record::<T>(key, value, false, primaries)?;
             let record_note = noted(&record)?;
             Ok((record, Some(record_note)))
         })
     }
 
     pub fn read_part<P: DeserializeOwned + Send + 'static>(&self) -> Read<TitoPaginated<P>> {
-        self.page(|key, value| Ok((index::part_copy::<P>(key, value)?, None)))
+        self.page(false, |key, value, _| {
+            Ok((index::part_copy::<P>(key, value)?, None))
+        })
     }
 
     pub fn read_ids(&self) -> Read<TitoPaginated<String>> {
-        self.page(|key, value| Ok((index::entry_id::<T>(key, value)?, None)))
+        self.page(false, |key, value, _| {
+            Ok((index::entry_id::<T>(key, value)?, None))
+        })
     }
 
     /// Seek one nonunique index key without fetching its value. Declare every field

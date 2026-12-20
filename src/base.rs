@@ -69,7 +69,7 @@ fn record_key<T: TitoModelConstraints>(id: &str) -> String {
     format!("{}:{}", T::key_prefix(), id)
 }
 
-fn storage_key<T: TitoModelConstraints>(id: &str) -> Vec<u8> {
+pub(crate) fn storage_key<T: TitoModelConstraints>(id: &str) -> Vec<u8> {
     match T::storage() {
         TitoStorage::Json => record_key::<T>(id).into_bytes(),
         TitoStorage::Row { table_id } => row_key(table_id, id),
@@ -114,7 +114,7 @@ pub(crate) fn noted<T: TitoModelConstraints>(record: &T) -> Result<Noted, TitoEr
     })
 }
 
-fn stored_record<T: TitoModelConstraints>(
+pub(crate) fn stored_record<T: TitoModelConstraints>(
     key: &str,
     id: &str,
     bytes: &[u8],
@@ -123,12 +123,12 @@ fn stored_record<T: TitoModelConstraints>(
         TitoError::DeserializationFailed(format!("Failed to deserialize record '{key}': {error}"))
     };
     let record: T = match T::storage() {
-        TitoStorage::Json => serde_json::from_slice(bytes)
-            .map_err(|error| failed(sanitize_json_error(&error)))?,
+        TitoStorage::Json => {
+            serde_json::from_slice(bytes).map_err(|error| failed(sanitize_json_error(&error)))?
+        }
         TitoStorage::Row { .. } => {
             let document = row_document(bytes).map_err(|error| failed(error.to_string()))?;
-            serde_json::from_value(document)
-                .map_err(|error| failed(sanitize_json_error(&error)))?
+            serde_json::from_value(document).map_err(|error| failed(sanitize_json_error(&error)))?
         }
     };
     if record.id() != id {
@@ -407,14 +407,15 @@ impl<T: TitoModelConstraints> TitoModel<TiKVBackend, T> {
             Ok(key) => key,
             Err(error) => return Read::refused(error),
         };
-        Read::new(
+        Read::indexed::<T>(
             Request::Keys(vec![key.clone().into_bytes()]),
             guard,
-            move |rows| {
+            Some(crate::read::Lookup::Unique(key.clone())),
+            move |rows, primaries| {
                 let Some(bytes) = single_row(rows)? else {
                     return Ok(Found::records(None, Vec::new()));
                 };
-                let record = index::unique_copy::<T>(&key, &bytes)?;
+                let record = index::record::<T>(&key, &bytes, true, primaries)?;
                 let records = vec![noted(&record)?];
                 Ok(Found::records(Some(record), records))
             },

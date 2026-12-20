@@ -188,7 +188,7 @@ A read is a note, `Read<T>`, that the model makes and `tx.batch_get` fetches. Ma
 | `read(id, guard)` | the record; `TitoError::NotFound` when it is missing |
 | `read_maybe(id, guard)` | `Option<T>` |
 | `read_many(ids, guard)` | the records found, in the order asked; missing ids are left out |
-| `read_unique(index, values, guard)` | the record holding that unique value, read from its entry's copy; `NotFound` when none does |
+| `read_unique(index, values, guard)` | the record holding that unique value, read from its full copy or by its primary key; `NotFound` when none does |
 | `read_unique_maybe(index, values, guard)` | `Option<T>` |
 | `read_unique_id(index, values, guard)` | the id of the record holding that unique value, read from a unique `KeysOnly` entry, so only the id crosses from TiKV; `NotFound` when none does |
 | `read_unique_id_maybe(index, values, guard)` | `Option<String>` |
@@ -197,8 +197,8 @@ A read is a note, `Read<T>`, that the model makes and `tx.batch_get` fetches. Ma
 `read_fields`, `read_fields_maybe` and `read_many_fields` read chosen fields of a model kept as a row
 ([Row storage and projected reads](#row-storage-and-projected-reads)).
 
-Each kind of unique entry has its own read: `read_unique` of a `KeysOnly` entry and `read_unique_id` of a `Full`
-entry fail with `TitoError::IndexError` naming the key. A guard on `read_unique_id` guards the record it names, as a
+Whole-record reads resolve `KeysOnly` references in one additional deduplicated batch in the same transaction. They verify that each primary still owns its index key. A missing or inconsistent owner fails with `TitoError::IndexError`.
+A `read_unique_id` of a `Full` entry fails with `TitoError::IndexError` naming the key. A guard on `read_unique_id` guards the record it names, as a
 projected read does; the id alone is no read of the record for an edit.
 
 `Read::map` converts an answer, for a repository that turns its stored type into its domain type; a conversion that
@@ -371,7 +371,7 @@ let page = users
 - `descending()` reads the keys from the end. `limit(Some(n))` returns at most `n` items, `None` every item, and
   `Some(0)` is refused. A page's `cursor` is set when more items follow; it is opaque, fits only the query that made
   it, and a cursor outside the query's range is refused.
-- `execute` reads whole records, from `Full` entries only; `execute_part::<P>` reads `Part` entries into `P`, a strict
+- `execute` reads whole records, from `Full` or `KeysOnly` entries; `execute_part::<P>` reads `Part` entries into `P`, a strict
   struct with no defaults and `deny_unknown_fields`, so a field renamed on the record but not in the list fails
   loudly; `execute_ids` reads the ids from every kind of entry. Anything else fails with `TitoError::IndexError` naming the key.
 - `execute*(None)` runs in a transaction of its own and `execute*(Some(&tx))` in the caller's. Inside a batch the same

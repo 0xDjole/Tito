@@ -42,7 +42,9 @@ Every native case is mandatory:
   index pages in both directions and `read_many`, and 16 queue events of almost 1 MiB pulled and
   acknowledged, their rows gone;
 - the `Full`, `KeysOnly` and `Part` entries of a record of 1 MiB read back: every `Full` entry
-  holds the record's bytes, every `KeysOnly` entry nothing and every `Part` entry its fields;
+  holds the record's bytes, a nonunique `KeysOnly` entry holds no value and each `Part` entry holds
+  its fields. Unique `KeysOnly` entries hold the record id. Whole-record reads follow the ids to
+  the primary records inside the transaction. Id-only reads do not fetch those records.
 - a save just under `MAX_SAVE_BYTES` commits its copies, and a larger one is refused with the save
   bound's message before it writes;
 - a cluster-worker handler acknowledges its own pending queue row inside the transaction that
