@@ -25,8 +25,9 @@ record versions) can't be read. Writers with different declarations must not run
 
 ## TiKV client dependency
 
-Tito depends on [`tikv-client`](https://crates.io/crates/tikv-client) 0.4.0 from crates.io, unmodified, with default
-features disabled. What Tito needs beyond the client lives in Tito's own transaction: it remembers the keys a batch
+Tito pins the upstream [`tikv-client` TLS update](https://github.com/tikv/client-rust/commit/dda06dbf58f34e9c7633b8a55dc7a1141683cafe)
+with default features disabled. The client and Tito use `tonic` 0.12 and `prost` 0.13. Use the pinned Git version
+of Tito until the corresponding client is available on crates.io. What Tito needs beyond the client lives in Tito's own transaction: it remembers the keys a batch
 read did not find, and a scan of a range the transaction wrote in reads the stored rows as of the transaction's start
 and lays the transaction's own writes over them (the client's own scan leaves out a key its transaction inserted).
 

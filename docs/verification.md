@@ -7,7 +7,7 @@ python3 scripts/verify.py --pd /path/to/pd-server --tikv /path/to/tikv-server
 ```
 
 This is one verification command. It builds all Tito targets, then runs every Tito test on a PD
-and a TiKV of its own. Tito depends on `tikv-client` 0.4.0 from crates.io, whose own tests are not
+and a TiKV of its own. Tito depends on the pinned upstream `tikv-client` Git revision, whose own tests are not
 part of this command.
 
 The command needs Python 3, the existing Rust toolchain through the normal `cargo` proxy, all locked
