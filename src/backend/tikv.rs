@@ -1,12 +1,8 @@
 use crate::backend::coprocessor::{Coprocessor, Projected};
 use crate::error::TitoError;
 use crate::exact::{self, ExactBatch};
-use crate::fence::{
-    exclusive_key_of, guard_keys, name_fence_keys, note_guard, note_name, note_write, Guards, Lost,
-    SharedFences,
-};
+use crate::fence::{guard_keys, name_fence_keys, note_guard, note_name, note_write, Guards};
 use crate::index::RememberedEntry;
-use crate::line::{Lines, Turn};
 use crate::queue::QueueNotification;
 use crate::read::{FieldsRequest, Guarded, Noted, Request, Rows};
 use crate::row::{document_field, row_document, row_key};
@@ -31,10 +27,9 @@ use tikv_client::{
     Backoff, ProtoLockInfo, Snapshot, Timestamp, TimestampExt, Transaction, TransactionClient,
     TransactionOptions,
 };
-use tokio::time::{sleep, timeout_at};
+use tokio::time::sleep;
 
 pub(crate) const MAX_TRANSACTION_RETRIES: u32 = 10;
-const CONFLICT_PATIENCE: Duration = Duration::from_secs(15);
 const MAX_READ_LOCK_RESOLUTION_ATTEMPTS: u32 = 8;
 const READ_LOCK_RESOLUTION_BACKOFF: Duration = Duration::from_millis(25);
 const TIMESTAMP_PATIENCE: Duration = Duration::from_secs(10);
@@ -109,20 +104,6 @@ fn is_retryable_tikv_error(error: &tikv_client::Error) -> bool {
             !errors.is_empty() && errors.iter().all(is_retryable_tikv_error)
         }
         _ => false,
-    }
-}
-
-fn write_conflicts(error: &tikv_client::Error) -> Vec<Option<(Vec<u8>, u64)>> {
-    match error {
-        tikv_client::Error::KeyError(key_error) => vec![key_error
-            .conflict
-            .as_ref()
-            .map(|conflict| (conflict.key.clone(), conflict.conflict_commit_ts))],
-        tikv_client::Error::MultipleKeyErrors(errors)
-        | tikv_client::Error::ExtractedErrors(errors) => {
-            errors.iter().flat_map(write_conflicts).collect()
-        }
-        _ => vec![None],
     }
 }
 
@@ -211,8 +192,6 @@ pub struct TiKVBackend {
     pub active_transactions: Arc<Mutex<HashMap<String, TiKVTransaction>>>,
     coprocessor: Arc<Coprocessor>,
     notification: QueueNotification,
-    shared_fences: Arc<SharedFences>,
-    lines: Arc<Lines>,
 }
 
 impl TiKVBackend {
@@ -309,9 +288,7 @@ impl TitoEngine for TiKVBackend {
             refused: Arc::new(std::sync::Mutex::new(None)),
             queue_wakes: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
             start_version,
-            shared_fences: self.shared_fences.clone(),
-            lines: self.lines.clone(),
-            lost: Arc::new(std::sync::Mutex::new(None)),
+            shared_fence_pick: rand::random(),
         })
     }
 
@@ -324,9 +301,6 @@ impl TitoEngine for TiKVBackend {
     {
         let mut retries = 0;
         let mut base_delay_ms = 50u64;
-        let mut contested = BTreeSet::new();
-        let mut turn = None;
-        let mut deadline = None;
 
         loop {
             let f_clone = f.clone();
@@ -367,35 +341,11 @@ impl TitoEngine for TiKVBackend {
                         return Ok(value);
                     }
                     Err(e) => {
-                        let lost = tx
-                            .lost
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .take();
                         if !e.is_commit_outcome_unknown() {
                             let _ = tx.rollback().await;
                         }
                         registration.finish().await;
 
-                        if let Some(lost) = lost.filter(|_| e.is_retryable()) {
-                            let deadline =
-                                *deadline.get_or_insert_with(|| Instant::now() + CONFLICT_PATIENCE);
-                            if let Lost::Records(records) = lost {
-                                contested.extend(records);
-                                let keeps_its_turn = turn
-                                    .as_mut()
-                                    .is_some_and(|turn: &mut Turn| turn.also(&contested));
-                                if !keeps_its_turn {
-                                    drop(turn.take());
-                                    let place = self.lines.wait(&contested);
-                                    turn = timeout_at(deadline.into(), place).await.ok();
-                                }
-                            }
-                            if Instant::now() < deadline {
-                                continue;
-                            }
-                            return Err(E::from(e));
-                        }
                         if commit_failure_action(&e, retries) == CommitFailureAction::Retry {
                             retries += 1;
                             let jitter = rand::thread_rng().gen_range(0..base_delay_ms / 2);
@@ -624,9 +574,7 @@ pub struct TiKVTransaction {
     refused: Arc<std::sync::Mutex<Option<TitoError>>>,
     queue_wakes: Arc<std::sync::Mutex<BTreeSet<(String, u32)>>>,
     start_version: u64,
-    shared_fences: Arc<SharedFences>,
-    lines: Arc<Lines>,
-    lost: Arc<std::sync::Mutex<Option<Lost>>>,
+    shared_fence_pick: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -752,15 +700,6 @@ impl TiKVTransaction {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(key);
-    }
-
-    fn saves(&self, line: &[u8], guards: &[Vec<u8>]) -> bool {
-        let exclusive = exclusive_key_of(line);
-        let written = self
-            .written
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        written.contains(line) || written.contains(&exclusive) || guards.contains(&exclusive)
     }
 
     fn written_span(&self, guards: &[Vec<u8>]) -> Option<(Vec<u8>, Vec<u8>)> {
@@ -1459,22 +1398,14 @@ impl TitoTransaction for TiKVTransaction {
             let _ = transaction.rollback().await;
             return Err(refused);
         }
-        let guards = guard_keys(
+        let keys: Vec<Vec<u8>> = guard_keys(
             &*self.guards.lock().await,
             self.wrote.load(Ordering::Acquire),
-        );
-        let Some(shared) = self.shared_fences.take(guards.shared, self.start_version) else {
-            let _ = transaction.rollback().await;
-            return Err(TitoError::Retryable(
-                "Every shared fence key of a record was used since this transaction began".into(),
-            ));
-        };
-        let keys: Vec<Vec<u8>> = guards
-            .exclusive
-            .into_iter()
-            .chain(shared.keys())
-            .map(String::into_bytes)
-            .collect();
+            self.shared_fence_pick,
+        )
+        .into_iter()
+        .map(String::into_bytes)
+        .collect();
         for key in &keys {
             transaction.delete(key.clone()).await.map_err(|e| {
                 classify_tikv_error(e, "Guard delete failed", &self.had_retryable_error)
@@ -1482,21 +1413,8 @@ impl TitoTransaction for TiKVTransaction {
         }
         self.commit_started.store(true, Ordering::Release);
         match transaction.commit().await {
-            Ok(version) => {
-                if let Some(version) = version {
-                    shared.saved(version.version());
-                }
-                Ok(())
-            }
+            Ok(_) => Ok(()),
             Err(error) => {
-                let mut lost = shared.refused(&write_conflicts(&error));
-                if let Some(Lost::Records(records)) = &mut lost {
-                    records.extend(self.lines.open_among(|line| self.saves(line, &keys)));
-                }
-                *self
-                    .lost
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = lost;
                 if let Some(taken) = already_exist_key(&error).and_then(|key| self.taken(&key)) {
                     return Err(taken);
                 }
@@ -1552,8 +1470,6 @@ impl TiKV {
             active_transactions: Arc::new(Mutex::new(HashMap::new())),
             coprocessor: Arc::new(Coprocessor::new(endpoint_strings)),
             notification: QueueNotification::default(),
-            shared_fences: Arc::new(SharedFences::default()),
-            lines: Arc::new(Lines::default()),
         })
     }
 }

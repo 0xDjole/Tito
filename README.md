@@ -13,9 +13,9 @@ A database layer on TiKV with indexing, transactions, and a built-in partitioned
   hold the whole record (`Full`), nothing (`KeysOnly`; a unique one holds the record id) or named fields (`Part`)
 - **Projected reads**: a model kept as a TiDB row reads chosen fields through TiKV's coprocessor, so only those fields
   cross from TiKV
-- **Guards**: a read for share or for update in a writing transaction conflicts with any save of its record; reads
-  for share don't conflict with each other, and a plain read guards nothing
-- **Transactions**: TiKV optimistic transactions; those that lose over one record take turns
+- **Guards**: a read for share or for update in a writing transaction conflicts with any save of its record; a plain
+  read guards nothing
+- **Transactions**: TiKV optimistic transactions, retried on conflicts
 - **Partitioned queue**: scheduled invocations partitioned by business key, published in the caller's transaction and
   deleted when their outcome commits
 
@@ -448,8 +448,8 @@ retried delete reads a new snapshot. `remove` checks no holders itself.
 
 Tito's TiKV transactions are optimistic, and TiKV checks only writes at commit. A transaction that
 read record A and wrote record B commits even if another transaction changed A in between. A guard
-turns the read into a write that both transactions make, so TiKV cancels one of them, Tito runs it
-again, and the new run sees the other's result.
+turns the read into a write that both transactions make, so TiKV cancels one of them, Tito retries
+it at most 10 times, and the retry sees the other's result.
 
 **Fence keys.** Every record of every model has 17 fence keys, its 16 shared keys and its exclusive
 key (above). Tito only ever deletes a fence key and never puts one. In TiKV a delete is a write: it conflicts with
@@ -468,52 +468,25 @@ removes it. Reads never see that entry, so to every reader a fence key doesn't e
 
 So:
 
-- two shared guards of one record don't conflict, as long as no more than 16 transactions that
-  overlap hold one;
+- two shared guards of one record conflict only when their transactions picked the same shared
+  key, about one pair in 16;
 - two exclusive guards of one record always conflict;
 - a shared and an exclusive guard of one record don't conflict;
 - a save or remove of a record conflicts with every guard of it that it overlaps.
 
 Unlike SQL, where `FOR UPDATE` and `FOR SHARE` locks of one row block each other, a read for update
-and a read for share of one record don't conflict here; only a save conflicts with both. A first run
-never waits: a conflict shows at commit, and Tito runs the loser again.
+and a read for share of one record don't conflict here; only a save conflicts with both. Nothing
+waits: a conflict shows at commit, and Tito retries the loser.
 
-**The shared key.** An engine remembers which transactions of its own used each shared key of a
-record. At commit a transaction takes, for every record it holds for share, a key that no other
-transaction is saving with and that nobody used since it began. Among those it takes the key used
-last, so the others stay free for transactions that take longer. If every key of a record was used
-since the transaction began, it counts as a conflict without asking TiKV. The memory only chooses the
-key: TiKV's own check at commit decides. It covers the records guarded last, 8,192 at least and 16,384
-at most, and a record it has forgotten counts as unused.
-
-Two servers don't see each other's choice, so they can take the same key. TiKV then refuses one of
-them, and its engine avoids that key of that record from then on, until all 16 keys were refused
-that way.
-
-**Taking turns.** A transaction that lost because somebody else saved a record it writes, or holds for
-update, gets in line for that record. The turns come in the order of arrival. When its turn comes the
-transaction runs again, and the next one waits until it has committed or given up. So forty saves of
-one record at the same moment take about as long as forty saves one after the other, and none of them
-loses again and again. A transaction that TiKV refused over nothing but shared keys gets in no line, it
-runs again at once.
-
-Every engine has its own lines, so with several servers one transaction of each tries at a time. A
-transaction that has not lost yet doesn't look at the lines either. Both can make a transaction lose
-in its turn; it then runs again and keeps its place, also when it lost over another record that
-nobody stands in line for. Otherwise it gets in line for all of them. After 15 seconds of losing it
-gives up with `TitoError::Retryable`.
-
-A closure must not start another transaction that saves the same records: the inner one would wait for
-the outer one's turn.
-
-After any other passing error, such as a region that moves to another store, Tito pauses first, 50 to
-75 milliseconds, twice as long after each further one and at most 3 seconds, and gives up after 10
-more runs.
+**The shared key.** A transaction draws one random number when it begins, and every shared guard
+it adds uses key `number % 16`. Two transactions that read the same twenty records conflict about
+one time in 16, the same as two that read one: either they drew one key or they didn't. A retry is
+a new transaction and draws again.
 
 **Names.** `tx.share(name)` and `tx.change(name)` guard something that is no record, such as the set
 of rows that a list is built from. A save that relies on the set shares its name, a save that changes
-the set changes the name, and the two conflict when they overlap. Saves that only share a name don't
-conflict with each other.
+the set changes the name, and the two conflict when they overlap. Two saves that only share one name
+conflict like two shared guards of one record: when they picked the same shared key.
 
 **When guards are added.** A transaction notes each record a `Share` or `Update` note returns; a `None` note notes
 nothing and cancels no guard. At commit, if the transaction wrote anything or holds an exclusive guard, Tito deletes

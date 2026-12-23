@@ -32,8 +32,6 @@ mod error;
 
 mod index;
 
-mod line;
-
 #[cfg(test)]
 mod tito_tests;
 

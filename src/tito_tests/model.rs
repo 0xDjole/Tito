@@ -1384,12 +1384,17 @@ async fn a_read_for_share_in_a_writing_transaction_deletes_one_shared_fence_key_
         .await
         .unwrap();
 
+    let mut numbers = Vec::new();
     for (table, id) in &guarded {
         let fences = fence_keys(table, id);
         let gone = deleted(&fences, &fences_left(engine, table, id).await);
         assert_eq!(gone.len(), 1, "{gone:?}");
-        assert!(shared_number(&gone[0]) < 16);
+        numbers.push(shared_number(&gone[0]));
     }
+    assert!(
+        numbers.iter().all(|number| *number == numbers[0]),
+        "{numbers:?}"
+    );
 }
 
 #[tokio::test]
@@ -1437,6 +1442,50 @@ async fn a_read_for_update_deletes_the_exclusive_fence_key_even_when_its_transac
     );
     assert_eq!(b_gone.len(), 1, "{b_gone:?}");
     assert!(shared_number(&b_gone[0]) < 16);
+}
+
+#[tokio::test]
+async fn a_shared_name_deletes_one_of_its_fence_keys_and_a_changed_name_deletes_all_of_them() {
+    let engine = &native_engine().await;
+    let scope = &fresh_scope();
+    let name = &format!("lib-model-set:{scope}");
+    let other = &format!("lib-model-set-beside:{scope}");
+    let scratch = &format!("lib-model-scratch:{scope}");
+    let fences = fence_keys("", name);
+    let beside = fence_keys("", other);
+    put_keys(engine, &[fences.clone(), beside.clone()].concat()).await;
+
+    engine
+        .transaction(|tx| async move {
+            tx.share(name).await;
+            Ok::<_, TitoError>(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(fences_left(engine, "", name).await, fences);
+
+    engine
+        .transaction(|tx| async move {
+            tx.share(name).await;
+            tx.share(name).await;
+            tx.put(scratch.as_bytes(), b"written").await
+        })
+        .await
+        .unwrap();
+    let gone = deleted(&fences, &fences_left(engine, "", name).await);
+    assert_eq!(gone.len(), 1, "{gone:?}");
+    assert!(shared_number(&gone[0]) < 16);
+
+    put_keys(engine, &fences).await;
+    engine
+        .transaction(|tx| async move {
+            tx.share(name).await;
+            tx.change(name).await
+        })
+        .await
+        .unwrap();
+    assert!(fences_left(engine, "", name).await.is_empty());
+    assert_eq!(fences_left(engine, "", other).await, beside);
 }
 
 #[tokio::test]

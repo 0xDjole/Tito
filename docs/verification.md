@@ -55,12 +55,9 @@ Every native case is mandatory:
 - guards on fence keys, which Tito only deletes (in TiKV a delete is a write: it leaves a Delete
   entry in the key's history until garbage collection, and reads never see it): a note with
   `Guard::Share` or `Guard::Update` in a transaction that writes conflicts at commit with an update
-  of its record, while index pages, scans and notes that find nothing add no guard; two
-  transactions that only share the same twenty records never conflict, a long one commits beside
-  forty short ones, sixteen that overlap commit and the seventeenth starts over, and two engines stop
-  refusing each other after they saw each other's keys; a changed name conflicts with the saves that
-  share it meanwhile and with nothing else; forty saves of one record at the same moment take turns
-  and all pass in at most 90 runs, and so do forty of two engines; two reads for update of
+  of its record, while index pages, scans and notes that find nothing add no guard; of 480 pairs of
+  transactions reading the same twenty records for share, 4 to 75 conflict; a changed name conflicts
+  with the saves that share it meanwhile and with nothing else; two reads for update of
   one record always conflict and the retry passes; a read for share and a read for update of one
   record commit together in either order; writers that read one record with `Guard::None` never
   conflict, such a read commits beside an update or a remove of its record, and a record the same
