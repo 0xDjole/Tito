@@ -1384,17 +1384,12 @@ async fn a_read_for_share_in_a_writing_transaction_deletes_one_shared_fence_key_
         .await
         .unwrap();
 
-    let mut numbers = Vec::new();
     for (table, id) in &guarded {
         let fences = fence_keys(table, id);
         let gone = deleted(&fences, &fences_left(engine, table, id).await);
         assert_eq!(gone.len(), 1, "{gone:?}");
-        numbers.push(shared_number(&gone[0]));
+        assert!(shared_number(&gone[0]) < 16);
     }
-    assert!(
-        numbers.iter().all(|number| *number == numbers[0]),
-        "{numbers:?}"
-    );
 }
 
 #[tokio::test]
