@@ -8,18 +8,16 @@ use crate::{
     fence::record_fence_keys,
     index::{self, Entry, Holds, INDEX_KEY_PREFIX},
     query::IndexQueryBuilder,
-    read::{field_rows, key_rows, single_row, FieldsRequest, Found, Guarded, Noted, Read, Request},
-    row::{encode_row, path_steps, place_field, row_document, row_id, row_key, row_prefix},
+    read::{key_rows, single_row, Found, Guarded, Noted, Read, RememberedRecord, Request},
     types::{
         Guard, Sealed, TitoEngine, TitoIndexField, TitoIndexValue, TitoModelConstraints,
-        TitoPaginated, TitoStorage, TitoTransaction,
+        TitoPaginated, TitoTransaction,
     },
     utils::{key_after_bytes, prefix_end, prefix_end_bytes, sanitize_json_error},
 };
 
 use base64::{engine::general_purpose, Engine};
-use serde::de::DeserializeOwned;
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 pub const MAX_SAVE_BYTES: usize = 67_108_864;
 const REBUILD_PAGE_RECORDS: u32 = 100;
@@ -70,17 +68,11 @@ fn record_key<T: TitoModelConstraints>(id: &str) -> String {
 }
 
 pub(crate) fn storage_key<T: TitoModelConstraints>(id: &str) -> Vec<u8> {
-    match T::storage() {
-        TitoStorage::Json => record_key::<T>(id).into_bytes(),
-        TitoStorage::Row { table_id } => row_key(table_id, id),
-    }
+    record_key::<T>(id).into_bytes()
 }
 
 fn storage_range<T: TitoModelConstraints>() -> Result<(Vec<u8>, Vec<u8>), TitoError> {
-    let first = match T::storage() {
-        TitoStorage::Json => format!("{}:", T::key_prefix()).into_bytes(),
-        TitoStorage::Row { table_id } => row_prefix(table_id),
-    };
+    let first = format!("{}:", T::key_prefix()).into_bytes();
     let end = prefix_end_bytes(&first).ok_or_else(|| {
         TitoError::InvalidInput("Scan prefix has no finite range endpoint".to_string())
     })?;
@@ -97,21 +89,16 @@ fn json_bytes(json: &Value) -> Result<Vec<u8>, TitoError> {
         .map_err(|error| TitoError::SerializationFailed(sanitize_json_error(&error)))
 }
 
-fn stored_value<T: TitoModelConstraints>(json: &Value, bytes: &[u8]) -> Result<Vec<u8>, TitoError> {
-    match T::storage() {
-        TitoStorage::Json => Ok(bytes.to_vec()),
-        TitoStorage::Row { .. } => encode_row(json),
-    }
-}
-
-pub(crate) fn noted<T: TitoModelConstraints>(record: &T) -> Result<Noted, TitoError> {
-    let id = record.id();
-    Ok(Noted {
+pub(crate) fn noted_raw<T: TitoModelConstraints>(id: String, bytes: Vec<u8>) -> Noted {
+    Noted {
         table: T::table(),
         key: record_key::<T>(&id),
-        entries: index::remembered_entries(record, &record_json(record)?)?,
+        entries: RememberedRecord::Raw {
+            bytes,
+            compute: index::remembered_entries_from_bytes::<T>,
+        },
         id,
-    })
+    }
 }
 
 pub(crate) fn stored_record<T: TitoModelConstraints>(
@@ -119,18 +106,12 @@ pub(crate) fn stored_record<T: TitoModelConstraints>(
     id: &str,
     bytes: &[u8],
 ) -> Result<T, TitoError> {
-    let failed = |error: String| {
-        TitoError::DeserializationFailed(format!("Failed to deserialize record '{key}': {error}"))
-    };
-    let record: T = match T::storage() {
-        TitoStorage::Json => {
-            serde_json::from_slice(bytes).map_err(|error| failed(sanitize_json_error(&error)))?
-        }
-        TitoStorage::Row { .. } => {
-            let document = row_document(bytes).map_err(|error| failed(error.to_string()))?;
-            serde_json::from_value(document).map_err(|error| failed(sanitize_json_error(&error)))?
-        }
-    };
+    let record: T = serde_json::from_slice(bytes).map_err(|error| {
+        TitoError::DeserializationFailed(format!(
+            "Failed to deserialize record '{key}': {}",
+            sanitize_json_error(&error)
+        ))
+    })?;
     if record.id() != id {
         return Err(TitoError::DeserializationFailed(format!(
             "Record '{key}' holds the id of another record"
@@ -139,16 +120,11 @@ pub(crate) fn stored_record<T: TitoModelConstraints>(
     Ok(record)
 }
 
-fn scanned_id<T: TitoModelConstraints>(first: &[u8], key: &[u8]) -> Result<String, TitoError> {
-    match T::storage() {
-        TitoStorage::Json => {
-            let id = key.strip_prefix(first).ok_or_else(|| {
-                TitoError::Internal("A scan of a table returned a key outside it".to_string())
-            })?;
-            utf8_key(id.to_vec())
-        }
-        TitoStorage::Row { .. } => row_id(first, key),
-    }
+fn scanned_id(first: &[u8], key: &[u8]) -> Result<String, TitoError> {
+    let id = key.strip_prefix(first).ok_or_else(|| {
+        TitoError::Internal("A scan of a table returned a key outside it".to_string())
+    })?;
+    utf8_key(id.to_vec())
 }
 
 pub(crate) fn utf8_key(key: Vec<u8>) -> Result<String, TitoError> {
@@ -177,34 +153,6 @@ pub(crate) fn check_cursor(cursor: &[u8], start: &[u8], end: &[u8]) -> Result<()
         ));
     }
     Ok(())
-}
-
-fn projected_paths(fields: &[&str]) -> Result<Vec<String>, TitoError> {
-    if fields.is_empty() {
-        return Err(TitoError::InvalidInput(
-            "A projected read names at least one field".to_string(),
-        ));
-    }
-    let mut paths: Vec<String> = Vec::with_capacity(fields.len());
-    for field in fields {
-        if path_steps(field).is_none() {
-            return Err(TitoError::InvalidInput(format!(
-                "A projected read field '{field}' must be dot-separated names of letters, digits and '_'"
-            )));
-        }
-        for path in &paths {
-            let nested = |outer: &str, inner: &str| {
-                inner == outer || inner.starts_with(&format!("{outer}."))
-            };
-            if nested(path, field) || nested(field, path) {
-                return Err(TitoError::InvalidInput(format!(
-                    "A projected read names '{path}' and '{field}', which overlap"
-                )));
-            }
-        }
-        paths.push(field.to_string());
-    }
-    Ok(paths)
 }
 
 fn entry_values(
@@ -284,7 +232,7 @@ impl<T: TitoModelConstraints> TitoModel<TiKVBackend, T> {
                     return Ok(Found::records(None, Vec::new()));
                 };
                 let record = stored_record::<T>(&key, &id, &bytes)?;
-                let records = vec![noted(&record)?];
+                let records = vec![noted_raw::<T>(id.clone(), bytes)];
                 Ok(Found::records(Some(record), records))
             },
         )
@@ -299,85 +247,8 @@ impl<T: TitoModelConstraints> TitoModel<TiKVBackend, T> {
                     continue;
                 };
                 let record = stored_record::<T>(&record_key::<T>(id), id, &bytes)?;
-                found.records.push(noted(&record)?);
+                found.records.push(noted_raw::<T>(id.clone(), bytes));
                 found.value.push(record);
-            }
-            Ok(found)
-        })
-    }
-
-    pub fn read_fields<P: DeserializeOwned + Send + 'static>(
-        &self,
-        id: &str,
-        fields: &[&str],
-        guard: Guard,
-    ) -> Read<P> {
-        let key = self.key(id);
-        self.read_fields_maybe(id, fields, guard).map(move |found| {
-            found
-                .ok_or_else(|| TitoError::NotFound(format!("Record '{key}' not found in database")))
-        })
-    }
-
-    pub fn read_fields_maybe<P: DeserializeOwned + Send + 'static>(
-        &self,
-        id: &str,
-        fields: &[&str],
-        guard: Guard,
-    ) -> Read<Option<P>> {
-        self.read_many_fields(vec![id.to_string()], fields, guard)
-            .map(|mut found| Ok(found.pop()))
-    }
-
-    pub fn read_many_fields<P: DeserializeOwned + Send + 'static>(
-        &self,
-        ids: Vec<String>,
-        fields: &[&str],
-        guard: Guard,
-    ) -> Read<Vec<P>> {
-        let TitoStorage::Row { table_id } = T::storage() else {
-            return Read::refused(TitoError::InvalidInput(format!(
-                "Model '{}' keeps JSON records; a projected read needs row storage",
-                T::table()
-            )));
-        };
-        let paths = match projected_paths(fields) {
-            Ok(paths) => paths,
-            Err(error) => return Read::refused(error),
-        };
-        let request = Request::Fields(FieldsRequest {
-            table_id,
-            ids: ids.clone(),
-            paths: paths.clone(),
-        });
-        Read::new(request, guard, move |rows| {
-            let mut found = Found::records(Vec::new(), Vec::new());
-            for (id, values) in ids.iter().zip(field_rows(rows)?) {
-                let Some(values) = values else {
-                    continue;
-                };
-                let key = record_key::<T>(id);
-                let mut document = Map::new();
-                for (path, value) in paths.iter().zip(values) {
-                    let Some(value) = value else {
-                        return Err(TitoError::DeserializationFailed(format!(
-                            "Record '{key}' holds no field '{path}'"
-                        )));
-                    };
-                    place_field(&mut document, path, value);
-                }
-                let part =
-                    serde_json::from_value::<P>(Value::Object(document)).map_err(|error| {
-                        TitoError::DeserializationFailed(format!(
-                            "Failed to deserialize the fields of record '{key}': {}",
-                            sanitize_json_error(&error)
-                        ))
-                    })?;
-                found.value.push(part);
-                found.guarded.push(Guarded {
-                    table: T::table(),
-                    id: id.clone(),
-                });
             }
             Ok(found)
         })
@@ -415,8 +286,8 @@ impl<T: TitoModelConstraints> TitoModel<TiKVBackend, T> {
                 let Some(bytes) = single_row(rows)? else {
                     return Ok(Found::records(None, Vec::new()));
                 };
-                let record = index::record::<T>(&key, &bytes, true, primaries)?;
-                let records = vec![noted(&record)?];
+                let (record, bytes) = index::record::<T>(&key, &bytes, true, primaries)?;
+                let records = vec![noted_raw::<T>(record.id(), bytes)];
                 Ok(Found::records(Some(record), records))
             },
         )
@@ -473,9 +344,8 @@ impl<T: TitoModelConstraints> TitoModel<TiKVBackend, T> {
         let stored = storage_key::<T>(&id);
         let json = record_json(record)?;
         let bytes = json_bytes(&json)?;
-        let value = stored_value::<T>(&json, &bytes)?;
         let written = entry_values(index::entries(record)?, &id, &json, &bytes)?;
-        check_save_size(&stored, &value, &written)?;
+        check_save_size(&stored, &bytes, &written)?;
         let remembered = written
             .iter()
             .map(|(entry, value)| index::remembered_entry(entry, value))
@@ -484,7 +354,7 @@ impl<T: TitoModelConstraints> TitoModel<TiKVBackend, T> {
             model: T::table(),
             id: id.clone(),
         };
-        tx.insert(stored, value, taken).await?;
+        tx.insert(stored, bytes, taken).await?;
         for (entry, value) in written {
             if entry.unique {
                 let taken = unique_violation::<T>(&entry);
@@ -494,7 +364,7 @@ impl<T: TitoModelConstraints> TitoModel<TiKVBackend, T> {
             }
         }
         delete_fences::<T>(&id, tx).await?;
-        tx.note_written(key, remembered);
+        tx.note_written(key, RememberedRecord::Computed(remembered));
         Ok(())
     }
 
@@ -506,7 +376,7 @@ impl<T: TitoModelConstraints> TitoModel<TiKVBackend, T> {
                 "An update of record '{key}' must keep its id"
             )));
         }
-        let Some(previous) = tx.remembered(&key) else {
+        let Some(previous) = tx.remembered(&key)? else {
             return Err(TitoError::UpdateFailed(format!(
                 "Record '{key}' was not read in this transaction"
             )));
@@ -514,9 +384,8 @@ impl<T: TitoModelConstraints> TitoModel<TiKVBackend, T> {
         let stored = storage_key::<T>(&id);
         let new_json = record_json(new)?;
         let new_bytes = json_bytes(&new_json)?;
-        let new_value = stored_value::<T>(&new_json, &new_bytes)?;
         let written = entry_values(index::entries(new)?, &id, &new_json, &new_bytes)?;
-        check_save_size(&stored, &new_value, &written)?;
+        check_save_size(&stored, &new_bytes, &written)?;
         let kept = written
             .iter()
             .map(|(entry, _)| entry.key.as_str())
@@ -530,7 +399,7 @@ impl<T: TitoModelConstraints> TitoModel<TiKVBackend, T> {
                 tx.delete(&entry.key).await?;
             }
         }
-        tx.put(&stored, &new_value).await?;
+        tx.put(&stored, &new_bytes).await?;
         for (entry, value) in &written {
             let Some(held) = before.get(entry.key.as_str()) else {
                 if entry.unique {
@@ -556,14 +425,14 @@ impl<T: TitoModelConstraints> TitoModel<TiKVBackend, T> {
             .iter()
             .map(|(entry, value)| index::remembered_entry(entry, value))
             .collect();
-        tx.note_written(key, remembered);
+        tx.note_written(key, RememberedRecord::Computed(remembered));
         Ok(())
     }
 
     pub async fn remove(&self, record: &T, tx: &TiKVTransaction) -> Result<(), TitoError> {
         let id = record.id();
         let key = self.key(&id);
-        let Some(previous) = tx.remembered(&key) else {
+        let Some(previous) = tx.remembered(&key)? else {
             return Err(TitoError::DeleteFailed(format!(
                 "Record '{key}' was not read in this transaction"
             )));
@@ -607,9 +476,9 @@ impl<T: TitoModelConstraints> TitoModel<TiKVBackend, T> {
         let mut items = Vec::with_capacity(rows.len());
         let mut records = Vec::with_capacity(rows.len());
         for (key, bytes) in rows {
-            let id = scanned_id::<T>(&first, &key)?;
+            let id = scanned_id(&first, &key)?;
             let record = stored_record::<T>(&record_key::<T>(&id), &id, &bytes)?;
-            records.push(noted(&record)?);
+            records.push(noted_raw::<T>(id, bytes));
             items.push(record);
         }
         tx.remember(records, Vec::new(), Guard::None).await;
@@ -672,7 +541,7 @@ impl<T: TitoModelConstraints> TitoModel<TiKVBackend, T> {
         let mut last = None;
         let mut writes = Vec::new();
         for (key, value) in rows {
-            let id = scanned_id::<T>(&first, &key)?;
+            let id = scanned_id(&first, &key)?;
             let record = stored_record::<T>(&record_key::<T>(&id), &id, &value)?;
             let json = record_json(&record)?;
             let record_bytes = json_bytes(&json)?;

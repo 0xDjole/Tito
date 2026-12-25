@@ -17,13 +17,12 @@ use crate::backend::tikv::{TiKVBackend, TiKVTransaction};
 use crate::queue::test_engine::{native_engine, unique_queue_name};
 use crate::queue::{
     run_cluster_worker, ClusterPartitionAssignment, ClusterWorkerConfig, Queue, QueueConfig,
-    QueueEvent, QueueHandlerOutcome, QueueHandlerResult, QueueNotification, QueueNotifier,
-    QueuePullCursor,
+    QueueEvent, QueueHandlerResult, QueueNotification, QueueNotifier, QueuePullCursor,
 };
 use crate::types::{Sealed, TitoEngine, TitoKvPair, TitoTransaction, TitoValue};
 use crate::{decode_index_integer, encode_index_integer, queue_partition_for_key, TitoError};
 
-type PayloadRun = BoxFuture<'static, QueueHandlerResult<Payload>>;
+type PayloadRun = BoxFuture<'static, QueueHandlerResult>;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct Payload {
@@ -536,11 +535,24 @@ async fn post_commit_notifier_strictness_deduplication_and_failure_silence() {
         .unwrap();
 
     let _ = notifier.take_partition_events();
-    queue
-        .reschedule(&target_key, target_event.rescheduled(now + 60_000))
+    let mut delivered = target_event.clone();
+    delivered.pending_key = Some(target_key);
+    let mut future_event = target_event.clone();
+    future_event.timestamp = now + 60_000;
+    future_event.pending_key = None;
+    engine
+        .transaction(|tx| {
+            let queue = queue.clone();
+            let delivered = delivered.clone();
+            let future_event = future_event.clone();
+            async move {
+                assert!(queue.ack_in_tx(&delivered, &tx).await?);
+                queue.publish_in_tx(future_event, &tx).await
+            }
+        })
         .await
         .unwrap();
-    assert!(notifier.take_partition_events().is_empty());
+    assert_eq!(notifier.take_partition_events().len(), 1);
 
     let pending = queue
         .scan_by_status::<Payload>(None, 10)
@@ -551,8 +563,21 @@ async fn post_commit_notifier_strictness_deduplication_and_failure_silence() {
         .into_iter()
         .find(|(_, e)| e.id == "retry-1")
         .unwrap();
-    queue
-        .reschedule(&target_key, target_event.rescheduled(now - 1_000))
+    let mut delivered = target_event.clone();
+    delivered.pending_key = Some(target_key);
+    let mut due_event = target_event.clone();
+    due_event.timestamp = now - 1_000;
+    due_event.pending_key = None;
+    engine
+        .transaction(|tx| {
+            let queue = queue.clone();
+            let delivered = delivered.clone();
+            let due_event = due_event.clone();
+            async move {
+                assert!(queue.ack_in_tx(&delivered, &tx).await?);
+                queue.publish_in_tx(due_event, &tx).await
+            }
+        })
         .await
         .unwrap();
     assert_eq!(notifier.take_partition_events().len(), 1);
@@ -585,7 +610,7 @@ async fn partition_worker_doorbell_wakes_and_processes_event_below_latency_budge
             Box::pin(async move {
                 *handled_at.lock().unwrap() = Some(Instant::now());
                 handled_notify.notify_one();
-                Ok(QueueHandlerOutcome::Acknowledge)
+                Ok(())
             })
         }
     };
@@ -777,7 +802,7 @@ async fn partition_worker_next_due_at_fires_future_job_on_time() {
             Box::pin(async move {
                 *handled_at.lock().unwrap() = Some(Instant::now());
                 handled_notify.notify_one();
-                Ok(QueueHandlerOutcome::Acknowledge)
+                Ok(())
             })
         }
     };
@@ -838,7 +863,7 @@ async fn cluster_rebalance_handover_completes_under_250ms_on_boot_join_and_shutd
     ));
 
     let handler = |_event: QueueEvent<Payload>| -> PayloadRun {
-        Box::pin(async { Ok(QueueHandlerOutcome::Acknowledge) })
+        Box::pin(async { Ok(()) })
     };
 
     let mut config_a = ClusterWorkerConfig::new("node-a");
@@ -943,7 +968,7 @@ async fn burst_coalescing_start_ge_cycle_end_and_concurrent_conflicts() {
                 if guard.len() >= target_count.load(Ordering::Acquire) {
                     all_done.notify_waiters();
                 }
-                Ok(QueueHandlerOutcome::Acknowledge)
+                Ok(())
             })
         }
     };

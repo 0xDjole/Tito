@@ -186,17 +186,40 @@ pub(crate) fn remembered_entry(entry: &Entry, value: &[u8]) -> RememberedEntry {
     }
 }
 
-pub(crate) fn remembered_entries<T: TitoModelTrait>(
-    record: &T,
-    json: &Value,
+pub(crate) fn remembered_entries_from_bytes<T: TitoModelTrait + DeserializeOwned>(
+    bytes: &[u8],
 ) -> Result<Vec<RememberedEntry>, TitoError> {
+    let record: T = serde_json::from_slice(bytes).map_err(|error| {
+        TitoError::DeserializationFailed(format!(
+            "Failed to deserialize record: {}",
+            sanitize_json_error(&error)
+        ))
+    })?;
     let id = record.id();
-    let mut remembered = Vec::new();
-    for entry in entries(record)? {
+    let entries = entries(&record)?;
+    let json = entries
+        .iter()
+        .any(|entry| matches!(entry.value, TitoIndexValue::Part(_)))
+        .then(|| {
+            serde_json::from_slice::<Value>(bytes).map_err(|error| {
+                TitoError::DeserializationFailed(format!(
+                    "Failed to deserialize record JSON: {}",
+                    sanitize_json_error(&error)
+                ))
+            })
+        })
+        .transpose()?;
+    let mut remembered = Vec::with_capacity(entries.len());
+    for entry in entries {
         let holds = match entry.value {
             TitoIndexValue::Full => Holds::Full,
             TitoIndexValue::KeysOnly => Holds::KeysOnly,
-            TitoIndexValue::Part(paths) => Holds::Part(part_bytes(paths, &id, json)?),
+            TitoIndexValue::Part(paths) => {
+                let json = json.as_ref().ok_or_else(|| {
+                    TitoError::Internal("Missing parsed JSON for Part index".to_string())
+                })?;
+                Holds::Part(part_bytes(paths, &id, json)?)
+            }
         };
         remembered.push(RememberedEntry {
             key: entry.key,
@@ -338,9 +361,9 @@ pub(crate) fn record<T: crate::types::TitoModelConstraints>(
     value: &[u8],
     unique: bool,
     primaries: &crate::read::Primaries,
-) -> Result<T, TitoError> {
+) -> Result<(T, Vec<u8>), TitoError> {
     let Some(id) = primary_id(key, value, unique)? else {
-        return copied_record(key, value, unique);
+        return copied_record_with_bytes(key, value, unique);
     };
     let bytes = primaries
         .get(&crate::base::storage_key::<T>(&id))
@@ -355,28 +378,28 @@ pub(crate) fn record<T: crate::types::TitoModelConstraints>(
             "Primary record disagrees with index key '{key}'"
         )));
     }
-    Ok(record)
+    Ok((record, bytes.clone()))
 }
 
 pub(crate) fn full_copy<T: TitoModelTrait + DeserializeOwned>(
     key: &str,
     value: &[u8],
 ) -> Result<T, TitoError> {
-    copied_record(key, value, false)
+    copied_record_with_bytes(key, value, false).map(|(record, _)| record)
 }
 
 pub(crate) fn unique_copy<T: TitoModelTrait + DeserializeOwned>(
     key: &str,
     value: &[u8],
 ) -> Result<T, TitoError> {
-    copied_record(key, value, true)
+    copied_record_with_bytes(key, value, true).map(|(record, _)| record)
 }
 
-fn copied_record<T: TitoModelTrait + DeserializeOwned>(
+fn copied_record_with_bytes<T: TitoModelTrait + DeserializeOwned>(
     key: &str,
     value: &[u8],
     unique: bool,
-) -> Result<T, TitoError> {
+) -> Result<(T, Vec<u8>), TitoError> {
     let bytes = match stored(key, value)? {
         Stored::Full(bytes) => bytes,
         Stored::KeysOnly => {
@@ -408,7 +431,7 @@ fn copied_record<T: TitoModelTrait + DeserializeOwned>(
             "Copied record for index key '{key}' disagrees with its key"
         )));
     }
-    Ok(record)
+    Ok((record, bytes.to_vec()))
 }
 
 pub(crate) fn part_copy<P: DeserializeOwned>(key: &str, value: &[u8]) -> Result<P, TitoError> {

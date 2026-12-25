@@ -10,13 +10,12 @@ pub(crate) mod test_engine;
 
 pub use cluster::{
     run_cluster_worker, run_resumable_cluster_worker, ClusterPartitionAssignment,
-    ClusterPartitions, ClusterWorkerConfig, ClusterWorkerNode,
+    ClusterPartitions, ClusterWorkerConfig, ClusterWorkerNode, PartitionQueueMetrics,
 };
 pub use partition::queue_partition_for_key;
 pub use types::{
-    QueueConfig, QueueDeletePage, QueueEvent, QueueHandlerOutcome, QueueHandlerResult,
-    QueueNotification, QueueNotifier, QueueOwner, QueuePullCursor, QueuePullPage, QueueScanPage,
-    MAX_QUEUE_OWNER_COMPONENT_BYTES,
+    QueueConfig, QueueDeletePage, QueueEvent, QueueHandlerResult, QueueNotification, QueueNotifier,
+    QueueOwner, QueuePullCursor, QueuePullPage, QueueScanPage, MAX_QUEUE_OWNER_COMPONENT_BYTES,
 };
 
 use std::collections::HashMap;
@@ -40,42 +39,7 @@ fn duration_millis(duration: Duration) -> i64 {
     i64::try_from(duration.as_nanos().div_ceil(1_000_000)).unwrap_or(i64::MAX)
 }
 
-#[derive(Clone, Copy)]
-enum QueueReplacementType {
-    Reschedule,
-    Advance,
-}
-
-impl QueueReplacementType {
-    fn action(self) -> &'static str {
-        match self {
-            Self::Reschedule => "reschedule",
-            Self::Advance => "advance",
-        }
-    }
-
-    fn replacement(self) -> &'static str {
-        match self {
-            Self::Reschedule => "rescheduled",
-            Self::Advance => "advanced",
-        }
-    }
-
-    fn validate_payload(self, current: &Value, next: &Value) -> Result<(), TitoError> {
-        match self {
-            Self::Reschedule if current != next => Err(TitoError::InvalidInput(
-                "A rescheduled row must preserve the event payload".to_string(),
-            )),
-            Self::Advance if current == next => Err(TitoError::InvalidInput(
-                "An advanced row must change the event payload".to_string(),
-            )),
-            _ => Ok(()),
-        }
-    }
-}
-
 struct PendingQueueEntry {
-    value: Value,
     id: String,
     owner: Option<QueueOwner>,
 }
@@ -252,11 +216,8 @@ impl<E: TitoEngine> Queue<E> {
         if let Some(owner) = &event.owner {
             owner.validate()?;
         }
-        let value = serde_json::to_value(&event)
-            .map_err(|error| TitoError::SerializationFailed(sanitize_json_error(&error)))?;
 
         Ok(PendingQueueEntry {
-            value,
             id: event.id,
             owner: event.owner,
         })
@@ -432,6 +393,7 @@ impl<E: TitoEngine> Queue<E> {
                         events: Vec::new(),
                         next_cursor: None,
                         next_due_at,
+                        oldest_due_at: None,
                     });
                 }
 
@@ -506,10 +468,13 @@ impl<E: TitoEngine> Queue<E> {
                     None
                 };
 
+                let oldest_due_at = events.first().map(|(_, event)| event.timestamp);
+
                 Ok::<_, TitoError>(QueuePullPage {
                     events,
                     next_cursor,
                     next_due_at,
+                    oldest_due_at,
                 })
                 }
             })
@@ -628,115 +593,6 @@ impl<E: TitoEngine> Queue<E> {
         self.delete_pending_entry(tx, storage_key.as_bytes(), current.owner.as_ref())
             .await?;
         Ok(true)
-    }
-
-    pub async fn reschedule<T: Serialize + DeserializeOwned + Clone + Send + Sync + 'static>(
-        &self,
-        storage_key: &str,
-        next: QueueEvent<T>,
-    ) -> Result<(), TitoError> {
-        self.replace_pending(storage_key, next, QueueReplacementType::Reschedule)
-            .await
-    }
-
-    pub async fn advance<T: Serialize + DeserializeOwned + Clone + Send + Sync + 'static>(
-        &self,
-        storage_key: &str,
-        next: QueueEvent<T>,
-    ) -> Result<(), TitoError> {
-        self.replace_pending(storage_key, next, QueueReplacementType::Advance)
-            .await
-    }
-
-    async fn replace_pending<T: Serialize + DeserializeOwned + Clone + Send + Sync + 'static>(
-        &self,
-        storage_key: &str,
-        next: QueueEvent<T>,
-        replacement_type: QueueReplacementType,
-    ) -> Result<(), TitoError> {
-        if let Some(owner) = next.owner.as_ref() {
-            owner.validate()?;
-        }
-        if !storage_key.starts_with(&self.pending_prefix()) {
-            return Err(TitoError::InvalidInput(format!(
-                "Only pending queue events can be {}",
-                replacement_type.replacement()
-            )));
-        }
-
-        let storage_key = storage_key.to_string();
-
-        self.engine
-            .transaction(|tx| {
-                let storage_key = storage_key.clone();
-                let next = next.clone();
-                async move {
-                    let Some(bytes) = tx.get(storage_key.as_bytes()).await.map_err(|error| {
-                        TitoError::QueryFailed(format!(
-                            "Get queue event to {}: {error}",
-                            replacement_type.action()
-                        ))
-                    })?
-                    else {
-                        return Ok::<_, TitoError>(());
-                    };
-
-                    let current = Self::read_pending_entry(&bytes)?;
-
-                    if current.id != next.id {
-                        return Err(TitoError::InvalidInput(format!(
-                            "A {} row must preserve the logical event id",
-                            replacement_type.replacement()
-                        )));
-                    }
-                    let current_key = current
-                        .value
-                        .get("key")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| {
-                            TitoError::DeserializationFailed(
-                                "Queue event missing partition key".to_string(),
-                            )
-                        })?;
-                    if current_key != next.key {
-                        return Err(TitoError::InvalidInput(format!(
-                            "A {} row must preserve the event partition key",
-                            replacement_type.replacement()
-                        )));
-                    }
-                    if current.owner.as_ref() != next.owner.as_ref() {
-                        return Err(TitoError::InvalidInput(format!(
-                            "A {} row must preserve the event owner",
-                            replacement_type.replacement()
-                        )));
-                    }
-                    let next_payload = serde_json::to_value(&next.payload).map_err(|error| {
-                        TitoError::SerializationFailed(sanitize_json_error(&error))
-                    })?;
-                    let current_payload = current.value.get("payload").ok_or_else(|| {
-                        TitoError::DeserializationFailed("Queue event missing payload".to_string())
-                    })?;
-                    replacement_type.validate_payload(current_payload, &next_payload)?;
-
-                    let partition = self.partition_for_key(&next.key);
-                    let pending_key =
-                        self.pending_key(partition, next.timestamp, tx.start_version(), &next.id);
-                    let pending_bytes = Self::serialize_new_event(&next)?;
-
-                    self.delete_pending_entry(&tx, storage_key.as_bytes(), current.owner.as_ref())
-                        .await?;
-                    tx.put(pending_key.as_bytes(), pending_bytes)
-                        .await
-                        .map_err(|error| TitoError::CreateFailed(error.to_string()))?;
-                    self.put_owner_index(&tx, next.owner.as_ref(), pending_key.as_bytes())
-                        .await?;
-                    if next.timestamp <= Utc::now().timestamp_millis() {
-                        tx.note_queue_wake(self.config.name(), partition);
-                    }
-                    Ok(())
-                }
-            })
-            .await
     }
 
     pub async fn clear(&self) -> Result<(), TitoError> {
@@ -1045,7 +901,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn acknowledged_rescheduled_and_advanced_rows_leave_no_finished_row() {
+    async fn acknowledged_and_continued_rows_leave_no_finished_row() {
         let queue = test_queue().await;
         let owner = QueueOwner::new("store", "finished").unwrap();
         let now = Utc::now().timestamp_millis();
@@ -1061,17 +917,44 @@ mod tests {
 
         let jobs = queue.pull::<Payload>(0, None, 10).await.unwrap().events;
         assert_eq!(jobs.len(), 3);
-        for (storage_key, event) in &jobs {
+        for (storage_key, mut event) in jobs {
+            event.pending_key = Some(storage_key.clone());
             match event.payload.name.as_str() {
-                "ack" => queue.ack(storage_key).await.unwrap(),
-                "reschedule" => queue
-                    .reschedule(storage_key, event.rescheduled(now + 60_000))
-                    .await
-                    .unwrap(),
+                "ack" => queue.ack(&storage_key).await.unwrap(),
+                "reschedule" => {
+                    queue
+                        .engine
+                        .transaction(|tx| {
+                            let queue = queue.clone();
+                            let event = event.clone();
+                            async move {
+                                assert!(queue.ack_in_tx(&event, &tx).await?);
+                                let mut next = event.clone();
+                                next.timestamp = now + 60_000;
+                                next.pending_key = None;
+                                queue.publish_in_tx(next, &tx).await
+                            }
+                        })
+                        .await
+                        .unwrap();
+                }
                 _ => {
-                    let mut next = event.rescheduled(now + 60_000);
-                    next.payload = payload("advanced");
-                    queue.advance(storage_key, next).await.unwrap();
+                    queue
+                        .engine
+                        .transaction(|tx| {
+                            let queue = queue.clone();
+                            let event = event.clone();
+                            async move {
+                                assert!(queue.ack_in_tx(&event, &tx).await?);
+                                let mut next = event.clone();
+                                next.timestamp = now + 60_000;
+                                next.payload = payload("advanced");
+                                next.pending_key = None;
+                                queue.publish_in_tx(next, &tx).await
+                            }
+                        })
+                        .await
+                        .unwrap();
                 }
             }
         }
@@ -1359,8 +1242,21 @@ mod tests {
             35
         );
         queue.ack(&rows[0].0).await.unwrap();
+        let (target_key, mut target_event) = rows[1].clone();
+        target_event.pending_key = Some(target_key.clone());
         queue
-            .reschedule(&rows[1].0, rows[1].1.rescheduled(60_000))
+            .engine
+            .transaction(|tx| {
+                let queue = queue.clone();
+                let target_event = target_event.clone();
+                async move {
+                    assert!(queue.ack_in_tx(&target_event, &tx).await?);
+                    let mut next = target_event.clone();
+                    next.timestamp = 60_000;
+                    next.pending_key = None;
+                    queue.publish_in_tx(next, &tx).await
+                }
+            })
             .await
             .unwrap();
         let pending = queue

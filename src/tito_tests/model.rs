@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::backend::tikv::{TiKVBackend, TiKVTransaction};
+use crate::fence::SHARED_FENCE_KEYS;
 use crate::queue::test_engine::{get_raw, keys_with_prefix, native_engine, put_raw};
 use crate::types::{TitoEngine, TitoModelConstraints, TitoTransaction};
 use crate::{
@@ -222,7 +223,7 @@ fn fence_keys(table: &str, id: &str) -> Vec<String> {
         encode_index_string(table),
         encode_index_string(id)
     );
-    let mut keys = (0..16)
+    let mut keys = (0..SHARED_FENCE_KEYS)
         .map(|number| format!("{base}:{number}"))
         .collect::<Vec<_>>();
     keys.push(format!("{base}:exclusive"));
@@ -249,8 +250,8 @@ fn shared_number(key: &str) -> u16 {
     key.rsplit(':')
         .next()
         .and_then(|number| number.parse::<u16>().ok())
-        .filter(|number| *number < 16)
-        .expect("A shared fence key ends with a number below 16")
+        .filter(|number| *number < SHARED_FENCE_KEYS)
+        .expect("A shared fence key ends with a number below SHARED_FENCE_KEYS")
 }
 
 async fn fences_left(engine: &TiKVBackend, table: &str, id: &str) -> Vec<String> {
@@ -1280,7 +1281,7 @@ async fn create_update_and_remove_each_delete_the_seventeen_escaped_fence_keys()
         name: "Odd".to_string(),
     };
     let fences = &fence_keys("lib-model-shops", &odd.id);
-    assert_eq!(fences.len(), 17);
+    assert_eq!(fences.len(), usize::from(SHARED_FENCE_KEYS) + 1);
     assert!(fences.contains(&format!("fence:lib-model-shops:{scope}\\:a\\\\b:7")));
     assert_eq!(
         fences.last(),
@@ -1441,7 +1442,7 @@ async fn a_read_for_update_deletes_the_exclusive_fence_key_even_when_its_transac
         &fences_left(engine, "lib-model-shops", &b.id).await,
     );
     assert_eq!(b_gone.len(), 1, "{b_gone:?}");
-    assert!(shared_number(&b_gone[0]) < 16);
+    assert!(shared_number(&b_gone[0]) < SHARED_FENCE_KEYS);
 }
 
 #[tokio::test]
@@ -1474,7 +1475,7 @@ async fn a_shared_name_deletes_one_of_its_fence_keys_and_a_changed_name_deletes_
         .unwrap();
     let gone = deleted(&fences, &fences_left(engine, "", name).await);
     assert_eq!(gone.len(), 1, "{gone:?}");
-    assert!(shared_number(&gone[0]) < 16);
+    assert!(shared_number(&gone[0]) < SHARED_FENCE_KEYS);
 
     put_keys(engine, &fences).await;
     engine
@@ -2144,5 +2145,109 @@ async fn a_save_refused_inside_its_transaction_ends_it_and_commits_none_of_its_w
     assert_eq!(
         get_raw(engine, &email_entry("hopper@example.com")).await,
         None
+    );
+}
+
+#[tokio::test]
+async fn lazy_remembered_entries_compute_on_mutation_for_part_and_non_part_indexes() {
+    let engine = &native_engine().await;
+    let shops = &engine.clone().model::<Shop>();
+    let members = &engine.clone().model::<Member>();
+    let scope = &fresh_scope();
+    let s1 = &shop(scope, "Original");
+    let s2 = &shop(scope, "Second");
+    let m1 = &member(scope, "lazy@example.com", "lazy");
+
+    let shop_raw = json_bytes(s1);
+    let shop_entries = crate::index::remembered_entries_from_bytes::<Shop>(&shop_raw).unwrap();
+    assert_eq!(shop_entries.len(), 2);
+    assert!(shop_entries.iter().any(|e| {
+        e.key == name_entry(scope, &s1.id)
+            && matches!(&e.holds, crate::index::Holds::Part(bytes) if serde_json::from_slice::<Value>(bytes).unwrap() == json!([s1.id, {"id": s1.id, "name": "Original"}]))
+    }));
+    let member_raw = json_bytes(m1);
+    let member_entries =
+        crate::index::remembered_entries_from_bytes::<Member>(&member_raw).unwrap();
+    assert_eq!(member_entries.len(), 2);
+    assert!(member_entries
+        .iter()
+        .all(|e| matches!(e.holds, crate::index::Holds::Full)));
+
+    engine
+        .transaction(|tx| async move {
+            shops.create(s1, &tx).await?;
+            shops.create(s2, &tx).await?;
+            members.create(m1, &tx).await
+        })
+        .await
+        .unwrap();
+
+    engine
+        .transaction(|tx| async move {
+            let mut by_scope = shops.query_by_index("lib-model-shop-by-scope");
+            by_scope.value(text(scope));
+            let (read_s1, page, read_m1) = tx
+                .batch_get((
+                    shops.read(&s1.id, Guard::None),
+                    by_scope.read(),
+                    members.read_unique(
+                        "lib-model-member-by-email",
+                        vec![text(scope), text("lazy@example.com")],
+                        Guard::None,
+                    ),
+                ))
+                .await?;
+            assert_eq!(read_s1, *s1);
+            assert_eq!(page.items.len(), 2);
+            assert_eq!(read_m1, *m1);
+
+            let first_computed = tx.remembered(&shops.key(&s1.id))?.unwrap();
+            let second_computed = tx.remembered(&shops.key(&s1.id))?.unwrap();
+            assert_eq!(first_computed.len(), 2);
+            assert_eq!(second_computed.len(), 2);
+
+            let mid = Shop {
+                name: "Middle".to_string(),
+                ..read_s1.clone()
+            };
+            shops.update(&read_s1, &mid, &tx).await?;
+            let final_s1 = Shop {
+                name: "Final".to_string(),
+                ..mid.clone()
+            };
+            shops.update(&mid, &final_s1, &tx).await?;
+
+            let updated_m1 = Member {
+                handle: "lazy-updated".to_string(),
+                ..read_m1.clone()
+            };
+            members.update(&read_m1, &updated_m1, &tx).await?;
+            shops.remove(s2, &tx).await
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(
+        stored_value(engine, &name_entry(scope, &s1.id)).await,
+        Some(json!([s1.id, {"id": s1.id, "name": "Final"}]))
+    );
+    assert_eq!(get_raw(engine, &shops.key(&s2.id)).await, None);
+    assert_eq!(get_raw(engine, &name_entry(scope, &s2.id)).await, None);
+    assert_eq!(
+        get_raw(
+            engine,
+            &format!("index:lib-model-member-by-handle:{scope}:lazy:")
+        )
+        .await,
+        None
+    );
+    assert_eq!(
+        stored_value(
+            engine,
+            &format!("index:lib-model-member-by-handle:{scope}:lazy-updated:")
+        )
+        .await
+        .map(|v| v["id"].clone()),
+        Some(json!(m1.id))
     );
 }

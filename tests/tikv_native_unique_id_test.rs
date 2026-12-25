@@ -8,12 +8,10 @@ use tito::backend::tikv::TiKVBackend;
 use tito::types::{TitoModelConstraints, TitoTransaction};
 use tito::{
     encode_index_string, Guard, TitoEngine, TitoError, TitoIndex, TitoIndexField, TitoIndexValue,
-    TitoModel, TitoModelTrait, TitoStorage,
+    TitoModel, TitoModelTrait,
 };
 use uuid::Uuid;
 
-const DOMAINED_TABLE: i64 = 9_006;
-const REBUILT_TABLE: i64 = 9_007;
 const BY_DOMAIN: &str = "unique-id-domained-by-domain";
 const REBUILT_BY_DOMAIN: &str = "unique-id-rebuilt-by-domain";
 
@@ -43,12 +41,6 @@ impl TitoModelTrait for Domained {
     fn id(&self) -> String {
         self.id.clone()
     }
-
-    fn storage() -> TitoStorage {
-        TitoStorage::Row {
-            table_id: DOMAINED_TABLE,
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -76,12 +68,6 @@ impl TitoModelTrait for Rebuilt {
     fn id(&self) -> String {
         self.id.clone()
     }
-
-    fn storage() -> TitoStorage {
-        TitoStorage::Row {
-            table_id: REBUILT_TABLE,
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -103,12 +89,6 @@ impl TitoModelTrait for Unindexed {
 
     fn id(&self) -> String {
         self.id.clone()
-    }
-
-    fn storage() -> TitoStorage {
-        TitoStorage::Row {
-            table_id: REBUILT_TABLE,
-        }
     }
 }
 

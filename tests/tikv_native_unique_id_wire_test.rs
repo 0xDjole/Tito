@@ -6,12 +6,10 @@ use serde::{Deserialize, Serialize};
 use tito::backend::tikv::TiKVBackend;
 use tito::{
     Guard, TitoEngine, TitoIndex, TitoIndexField, TitoIndexValue, TitoModel, TitoModelTrait,
-    TitoStorage,
 };
 use uuid::Uuid;
 use wire::{measured, middle, Traffic};
 
-const WIRE_DOMAIN_TABLE: i64 = 9_008;
 const ID_BY_DOMAIN: &str = "unique-id-wire-by-domain";
 const COPY_BY_DOMAIN: &str = "unique-id-wire-copy-by-domain";
 const ROUNDS: usize = 9;
@@ -49,12 +47,6 @@ impl TitoModelTrait for WireDomain {
 
     fn id(&self) -> String {
         self.id.clone()
-    }
-
-    fn storage() -> TitoStorage {
-        TitoStorage::Row {
-            table_id: WIRE_DOMAIN_TABLE,
-        }
     }
 }
 

@@ -11,13 +11,11 @@ A database layer on TiKV with indexing, transactions, and a built-in partitioned
   share a TiKV `BatchCommands` request on a clean snapshot
 - **One kind of index**: `indexes()` returns the record's `TitoIndex { name, fields, value, unique }` entries, which
   hold the whole record (`Full`), nothing (`KeysOnly`; a unique one holds the record id) or named fields (`Part`)
-- **Projected reads**: a model kept as a TiDB row reads chosen fields through TiKV's coprocessor, so only those fields
-  cross from TiKV
 - **Guards**: a read for share or for update in a writing transaction conflicts with any save of its record; a plain
   read guards nothing
 - **Transactions**: TiKV optimistic transactions, retried on conflicts
 - **Partitioned queue**: scheduled invocations partitioned by business key, published in the caller's transaction and
-  deleted when their outcome commits
+  deleted when acknowledged
 
 This shape is installed on a fresh database. There is no migration or old-format compatibility path: Tito reads
 exactly this format, so data written by earlier revisions (reverse indexes, `unique-index:` and `holder-index:` keys,
@@ -47,12 +45,11 @@ client's own code applies), Tito rolls that transaction back with the client's l
 the next attempt passes. Until then the transaction may still be writing its primary, so its locks stay. A lock lives
 at least 3 seconds, so Tito looks a lock up only once its transaction is that old.
 
-The client has no coprocessor request. For [projected reads](#row-storage-and-projected-reads) Tito sends TiKV's
-`Coprocessor` call itself over gRPC (`tonic` and `prost`, the versions the client uses): it asks PD for the leader
+The client has no multi-scan `BatchCommands` request. For mixed exact-key and bounded scan batches Tito sends TiKV's
+`BatchCommands` call itself over gRPC (`tonic` and `prost`, the versions the client uses): it asks PD for the leader
 member, the region of a key and the address of a store, caches regions and store channels, and asks PD again when TiKV
 answers that a region moved, split or has another leader. PD and TiKV keep a region's bounds as encoded keys, so Tito
-encodes a key the way the client does before it looks up the key's region. A lock a projected read meets goes to the client's lock
-resolution, and a lock whose primary was never written is rolled back once its lifetime ends, as above.
+encodes a key the way the client does before it looks up the key's region. Missing replies, locks and region errors fall back to the transaction client.
 
 PD can't give timestamps for a moment while it changes leader, and the client gives up after ten quick tries. Tito
 asks again for a transaction's start timestamp for up to 10 seconds, waiting longer between tries. A commit whose
@@ -145,7 +142,7 @@ takes options.
 table:{table}:{id}                              the record
 index:{name}:{value}:…:{value}:{id}:            an index entry
 index:{name}:{value}:…:{value}:                 an entry of a unique index
-fence:{table}:{id}:0 … fence:{table}:{id}:15    the shared fence keys
+fence:{table}:{id}:0 … fence:{table}:{id}:63    the shared fence keys
 fence:{table}:{id}:exclusive                    the exclusive fence key
 fence::{name}:0 … fence::{name}:exclusive       the fence keys of a name
 ```
@@ -196,12 +193,8 @@ A read is a note, `Read<T>`, that the model makes and `tx.batch_get` fetches. Ma
 | `read_unique_id_maybe(index, values, guard)` | `Option<String>` |
 | `query_by_index(…).read()`, `.read_part::<P>()`, `.read_ids()` | a page of an index ([Index queries](#index-queries)) |
 
-`read_fields`, `read_fields_maybe` and `read_many_fields` read chosen fields of a model kept as a row
-([Row storage and projected reads](#row-storage-and-projected-reads)).
-
 Whole-record reads resolve `KeysOnly` references in one additional deduplicated batch in the same transaction. They verify that each primary still owns its index key. A missing or inconsistent owner fails with `TitoError::IndexError`.
-A `read_unique_id` of a `Full` entry fails with `TitoError::IndexError` naming the key. A guard on `read_unique_id` guards the record it names, as a
-projected read does; the id alone is no read of the record for an edit.
+A `read_unique_id` of a `Full` entry fails with `TitoError::IndexError` naming the key. A guard on `read_unique_id` guards the record it names; the id alone is no read of the record for an edit.
 
 `Read::map` converts an answer, for a repository that turns its stored type into its domain type; a conversion that
 fails is corrupt storage and returns `TitoError::DeserializationFailed`.
@@ -215,7 +208,7 @@ range by region and sends a `BatchCommands` message per leader store. A warm sin
 message when it fits within 1,024 keys, 256 regional commands, 201 rows per scan including lookahead, and
 4 MiB of request data. Routing a cold request can require additional calls. Tito matches replies by request ID,
 orders each range and applies its limit after joining the pieces. Missing replies, locks and region errors retry the
-read through the transaction client. A write buffer, cached records, projections or an oversized read also use
+read through the transaction client. A write buffer, cached records or an oversized read also use
 the regular transaction path. A key this transaction already read or wrote is answered from its memory, so keys that are all known send
 nothing, and a key a batch read did not find stays known as missing. A read that depends on another
 goes in the next call. A tuple's error is its first element's, and every other element's error converts into it
@@ -241,53 +234,6 @@ plus returned values). Each occurrence counts toward both limits. A miss returns
 An empty stored value returns `Some(Vec::new())`. Exceeding a limit fails the entire read.
 The transaction sees its own changes. An exact read adds no guard. Every competing change
 must write or delete the same status key for a stale decision to conflict at commit.
-
-## Row storage and projected reads
-
-```rust
-impl TitoModelTrait for Network {
-    fn storage() -> TitoStorage {
-        TitoStorage::Row { table_id: 1 }
-    }
-}
-
-#[derive(Deserialize)]
-struct NetworkBasics {
-    id: String,
-    name: String,
-    status: NetworkStatus,
-}
-
-let basics = tx
-    .batch_get(networks.read_fields::<NetworkBasics>(&id, &["id", "name", "status"], Guard::None))
-    .await?;
-```
-
-`storage()` defaults to `TitoStorage::Json`: the record's JSON bytes under `table:{table}:{id}`. A model whose
-`storage()` returns `TitoStorage::Row { table_id }` keeps each record as one TiDB row: the key is TiDB's row key of
-that table id with the record's id as its handle (`t{table_id}_r{id}`, both in TiDB's key encoding), and the value is
-a row of two columns, the id and the record in TiDB's binary JSON. The application gives each such model a table id
-of its own. Full reads, writes, index entries, index pages, scans and cursors work the same for both; a full read
-decodes and checks the whole row.
-
-| Note | Answer |
-| --- | --- |
-| `read_fields::<P>(id, fields, guard)` | `P` built from the named fields; `TitoError::NotFound` when the record is missing |
-| `read_fields_maybe::<P>(id, fields, guard)` | `Option<P>` |
-| `read_many_fields::<P>(ids, fields, guard)` | a `P` for each record found, in the order asked; missing ids are left out |
-
-A field is a dotted path of names (`status`, `identity.policy`). Tito sends TiKV a coprocessor request per region: a
-scan of the asked rows and one `json_extract` per field, so only those fields cross from TiKV. The fields build one
-JSON object (`identity.policy` lands under `identity`), which deserializes into `P`. A record that lacks a selected
-field fails the read with `TitoError::DeserializationFailed` naming the record and the field, and so does a field `P`
-can't read; a JSON `null` is a value. Fields that repeat or overlap (`identity` and `identity.policy`), an empty list
-and a model kept as JSON are refused with `TitoError::InvalidInput`.
-
-A projected read sits in a batch with other notes and reads the transaction's snapshot. A record this transaction
-created, updated or removed is answered from its own writes, and a record it found missing stays missing. A lock is
-resolved as for any read. The read takes the guard it names, but it is not a full read: it leaves nothing in the
-transaction's memory, so an `update` or `remove` of that record still needs a full read in the same transaction, and
-only a full record is ever saved.
 
 ## Writes
 
@@ -326,16 +272,18 @@ db.transaction(|tx| {
   `KeysOnly` key alone. `old` names the record by its id, and `new` keeps that id
   (`TitoError::UpdateFailed("An update of record '{key}' must keep its id")`).
 - `remove(&record, &tx)` removes the record and every entry.
-- None of the three reads TiKV. A transaction remembers, for every record it read or wrote, the record's index
-  entries as they are stored (computed from the record as read, or as a create or an update wrote it). An update and
-  a remove take the entries to replace or delete from that memory, never from the copy handed over, so a copy rebuilt
-  from a domain type that is not byte-exact saves right and can't leave a stale entry behind; a writer that changed
-  the record since the read is caught by the commit conflict. A record this transaction did not read or write is
-  refused (`TitoError::UpdateFailed` or `TitoError::DeleteFailed`, "Record '{key}' was not read in this
-  transaction"). A record counts as read when a note or an index page returned it whole (by id, by a unique value, a
-  `Full` page); a `Part` or id page, a projected read and `read_unique_id` don't count. A create or an update in the same transaction is its latest state,
-  and a remove forgets it.
-- Each of the three deletes the record's 17 fence keys ([Guards](#guards)).
+- None of the three reads TiKV. A transaction remembers the raw JSON bytes of every record it read whole, and
+  computes its prior index entries lazily inside `update` or `remove` (caching the computed entries for later writes
+  in the same transaction, and parsing into `serde_json::Value` only if any declared index uses `TitoIndexValue::Part`).
+  A `create` or `update` remembers the entries it wrote directly. An update and a remove take the entries to replace or
+  delete from that memory, never from the copy handed over, so a copy rebuilt from a domain type that is not byte-exact
+  saves right and can't leave a stale entry behind; a writer that changed the record since the read is caught by the
+  commit conflict. A record this transaction did not read or write is refused (`TitoError::UpdateFailed` or
+  `TitoError::DeleteFailed`, "Record '{key}' was not read in this transaction"). A record counts as read when a note
+  or an index page returned it whole (by id, by a unique value, a `Full` page); a `Part` or id page and
+  `read_unique_id` don't count. A create or an update in the same transaction is its latest state, and a remove forgets
+  it.
+- Each of the three deletes the record's 65 fence keys ([Guards](#guards)).
 - Tito keeps no reverse index, no record versions and no timestamps: a record is stored as it is handed over.
 - In one transaction a unique value passes from one record to another when the record giving it up is updated
   first. A swap of two records' values needs a temporary value: whichever update runs first inserts a value the other
@@ -440,7 +388,7 @@ if holders.items.is_empty() {
 
 The check reads at most two entry keys, the second only to tell whether more follow, and no record. A save and a
 delete that overlap conflict: the save's read deletes one of the held record's shared fence keys and the remove
-deletes all 17. Tito retries one of them: the retried delete finds the new holder, or the retried save finds the
+deletes all 65. Tito retries one of them: the retried delete finds the new holder, or the retried save finds the
 record gone. The index read has to run in the delete's own transaction, since TiKV doesn't check reads and the
 retried delete reads a new snapshot. `remove` checks no holders itself.
 
@@ -451,7 +399,7 @@ read record A and wrote record B commits even if another transaction changed A i
 turns the read into a write that both transactions make, so TiKV cancels one of them, Tito retries
 it at most 10 times, and the retry sees the other's result.
 
-**Fence keys.** Every record of every model has 17 fence keys, its 16 shared keys and its exclusive
+**Fence keys.** Every record of every model has 65 fence keys, its 64 shared keys and its exclusive
 key (above). Tito only ever deletes a fence key and never puts one. In TiKV a delete is a write: it conflicts with
 any other write of the key, and TiKV keeps it as a Delete entry in the key's history until garbage collection
 removes it. Reads never see that entry, so to every reader a fence key doesn't exist.
@@ -460,16 +408,16 @@ removes it. Reads never see that entry, so to every reader a fence key doesn't e
 | --- | --- |
 | a note with `Guard::Share` that finds its record, in a transaction that writes | one shared key of that record, at commit |
 | a note with `Guard::Update` that finds its record | the record's exclusive key, at commit |
-| `create`, `update`, `remove` | all 17 keys of the record |
+| `create`, `update`, `remove` | all 65 keys of the record |
 | `tx.share(name)`, in a transaction that writes | one shared key of that name, at commit |
-| `tx.change(name)` | all 17 keys of the name |
+| `tx.change(name)` | all 65 keys of the name |
 | a note with `Guard::Share` or a `tx.share(name)` in a transaction that writes nothing | nothing |
 | a note with `Guard::None`, an index page, `scan_records`, a note that finds nothing | nothing |
 
 So:
 
 - two shared guards of one record conflict only when their transactions picked the same shared
-  key, about one pair in 16;
+  key, about one pair in 64;
 - two exclusive guards of one record always conflict;
 - a shared and an exclusive guard of one record don't conflict;
 - a save or remove of a record conflicts with every guard of it that it overlaps.
@@ -479,8 +427,8 @@ and a read for share of one record don't conflict here; only a save conflicts wi
 waits: a conflict shows at commit, and Tito retries the loser.
 
 **The shared key.** A transaction draws one random number when it begins, and every shared guard
-it adds uses key `number % 16`. Two transactions that read the same twenty records conflict about
-one time in 16, the same as two that read one: either they drew one key or they didn't. A retry is
+it adds uses key `number % 64`. Two transactions that read the same twenty records conflict about
+one time in 64, the same as two that read one: either they drew one key or they didn't. A retry is
 a new transaction and draws again.
 
 **Names.** `tx.share(name)` and `tx.change(name)` guard something that is no record, such as the set
@@ -566,20 +514,18 @@ same configuration. Cursors and mutation keys from another queue are rejected; c
 untouched. Named queues do not isolate application models.
 
 Queue events are partitioned by their business key, carry their own signed Unix epoch-millisecond timestamp, and
-stay in the queue until the outcome of a handler commits. The full `i64` range is stored and ordered exactly;
-negative timestamps are reachable due times, not invalid values. Tito has no automatic retry policy, retry counter,
-backoff, failed state or DLQ, and the queue keeps no finished row: it holds only work still to run, so it needs no
+stay in the queue until acknowledged. The full `i64` range is stored and ordered exactly;
+negative timestamps are reachable due times, not invalid values. The queue stays strictly minimal (`publish` /
+`publish_in_tx`, `pull`, `ack` / `ack_in_tx`): Tito has no native reschedule, advance, replacement, retry policy, retry
+counter, backoff, failed state or DLQ, and keeps no finished row: it holds only work still to run, so it needs no
 retention setting or cleanup.
 
-Handlers return `QueueHandlerResult<T>`, an alias for `Result<QueueHandlerOutcome<T>, TitoError>`.
+Handlers return `QueueHandlerResult`, an alias for `Result<(), TitoError>`.
 
-- `Ok(QueueHandlerOutcome::Acknowledge)` deletes the current row and its owner-index row.
-- `Ok(QueueHandlerOutcome::Reschedule(next_event))` deletes them and, in the same transaction, inserts the supplied
-  replacement row.
-- `Ok(QueueHandlerOutcome::Advance(next_event))` deletes them and, in the same transaction, inserts the supplied next
-  typed payload.
-- `Err(_)`, a handler panic, executor timeout, lost worker, or queue-commit failure produces no persisted outcome, so
-  the exact current invocation remains pending.
+- `Ok(())` acknowledges the delivery by calling `queue.ack(&storage_key)` (a no-op if the handler already called
+  `ack_in_tx`).
+- `Err(_)`, a handler panic, executor timeout, lost worker, or queue-commit failure leaves the exact current invocation
+  pending for redelivery.
 
 A handler whose work is one Tito transaction can complete its own invocation inside that
 transaction, so the work applies exactly once. Workers hand every delivered event the storage key
@@ -589,11 +535,8 @@ handler itself sets it from the row's storage key. `queue.ack_in_tx(&event, &tx)
 row in the caller's transaction and returns `true`, or returns `false` when the row is already
 gone, and the handler then skips its work. Two deliveries of one row both write its pending key:
 the later commit conflicts, and its retry finds the row gone and skips. A rolled-back transaction
-leaves the row pending for redelivery. Such a handler returns `Acknowledge`; the worker's separate
-acknowledgement then finds no pending row and changes nothing, while a `Reschedule` or `Advance`
-returned after an in-transaction acknowledgement writes no successor. `ack_in_tx` refuses an event
-without a pending key, a key outside the pending rows of its queue, and a pending row of another
-event.
+leaves the row pending for redelivery. `ack_in_tx` refuses an event without a pending key, a key
+outside the pending rows of its queue, and a pending row of another event.
 
 For claims and operator decisions, `queue.load_pending_in_tx::<Payload>(&storage_key, &event_id, &tx)`
 loads the exact stored invocation, using the pending key from delivery or a trusted owner scan.
@@ -605,12 +548,9 @@ authority and expected claim on every attempt. To consume the invocation, requir
 `ack_in_tx` to succeed in the same transaction as the decision.
 
 Each event's own timestamp determines when it becomes runnable. Tito indexes that timestamp but never chooses or
-changes it. A domain that needs another invocation supplies a replacement event carrying the desired timestamp; Tito
-only commits the delete-and-insert transaction. `Reschedule` requires the logical event ID, partition key, owner, and
-payload to remain identical, so only the timestamp may change. `QueueEvent::rescheduled` constructs that replacement.
-`Advance` also preserves the ID, key, and owner, but requires the typed payload to change; its replacement timestamp
-remains application-owned. Nothing keeps the prior payload. Provider leases and processing deadlines belong only to
-domain records.
+changes it. When an application needs a retry, delay, or continuation, its handler atomically acknowledges the
+current event (`ack_in_tx`) and publishes a successor event (`publish_in_tx`) with the desired payload and timestamp
+in the same transaction. Provider leases and processing deadlines belong only to domain records.
 
 Every new invocation must serialize to at most `MAX_QUEUE_EVENT_BYTES` (1 MiB). Publication rejects
 larger events before writing anything. Queue range reads preserve their public logical page size while
@@ -619,7 +559,7 @@ asking the engine for at most 16 invocations per scan.
 ```rust
 use std::sync::Arc;
 use futures::FutureExt;
-use tito::{ClusterWorkerConfig, Queue, QueueConfig, QueueEvent, QueueHandlerOutcome};
+use tito::{ClusterWorkerConfig, Queue, QueueConfig, QueueEvent};
 use tito::queue::run_cluster_worker;
 
 let queue = Arc::new(Queue::new(db.clone(), QueueConfig::new(4)));
@@ -636,8 +576,7 @@ run_cluster_worker(
     queue,
     ClusterWorkerConfig::from_env(),
     |event: QueueEvent<UserCreated>| async move {
-        handle_user_created(event).await?;
-        Ok(QueueHandlerOutcome::Acknowledge)
+        handle_user_created(event).await
     }.boxed(),
     shutdown_rx,
 ).await;
@@ -645,31 +584,33 @@ run_cluster_worker(
 
 Every node runs `run_cluster_worker`, and nothing is elected. A partition's row names only its holder, or nobody,
 and is written only when the holder changes. A node's heartbeat row is its lease on every partition it holds: a node
-is alive while its heartbeat is less than `lease_ttl` (30 seconds) old. Every `heartbeat_interval` (5 seconds) each
-node, by itself, writes its heartbeat, reads all heartbeats, works out its own share among the live nodes (sorted by
-node id, a contiguous range of partitions each), takes each row of its share that is missing, names nobody or names a
-node that isn't alive, and stops the worker of each row it holds outside its share and of each row that now names
-another node. A row is given back only after its worker has finished its current event and written that event's
-outcome. Any node deletes heartbeat rows older than `stale_node_ttl` (5 minutes). A node that stops cleanly gives its
-partitions back and deletes its heartbeat row in one transaction; a node that crashes writes nothing, so its rows
-wait until its heartbeat is `lease_ttl` old. A worker knows it holds its partition from its node's memory alone:
-before each event it checks that its node's step hasn't told it to stop and that its node's last successful
-heartbeat is less than `lease_ttl` minus two heartbeat intervals old. After the handler there is no check: its
-outcome is applied even when the partition moved while it ran, and when two nodes ran the same event, the second
-outcome finds the row gone and changes nothing. `ClusterWorkerConfig::from_env()` names the node from `POD_NAME` and
-`POD_UID`, or from the host name and process id, followed by a boot id.
+is alive while its heartbeat (stamped with PD/TiKV's shared `start_physical_ms` clock) is less than `lease_ttl`
+(30 seconds) old. Every `heartbeat_interval` (5 seconds) each node, by itself, writes its heartbeat, reads all
+heartbeats, works out its own share among the live nodes (sorted by node id, a contiguous range of partitions each),
+takes each row of its share that is missing, names nobody or names a node that isn't alive, and stops the worker of
+each row it holds outside its share and of each row that now names another node. A row is given back only after its
+worker has finished its current event and acknowledged it. Any node deletes heartbeat rows older than `stale_node_ttl`
+(5 minutes). A node that stops cleanly gives its partitions back and deletes its heartbeat row in one transaction; a
+node that crashes writes nothing, so its rows wait until its heartbeat is `lease_ttl` old. A worker tracks local lease
+validity using a monotonic `Instant` captured before each heartbeat attempt: before each event it checks that its
+node's step hasn't told it to stop and that `last_heartbeat_started.elapsed() < lease_ttl - 2 * heartbeat_interval`.
+After the handler there is no check: its acknowledgement runs even when the partition moved while it ran, and when two
+nodes ran the same event, `ack_in_tx` conflicts on the second or `ack` finds the row gone and changes nothing.
+`ClusterWorkerConfig::from_env()` names the node from `POD_NAME` and `POD_UID`, or from the host name and process id,
+followed by a boot id. Set `ClusterWorkerConfig.metrics` (`PartitionQueueMetrics`) to observe each owned partition's
+oldest due timestamp without polling TiKV.
 
 An optional `QueueOwner` gives an application a bounded ownership index without changing due-time
-ordering. Tito writes that secondary key in the same transaction as publication, moves it atomically
-on reschedule and advance, and removes it with the queue row. `scan_by_owner` pages one owner's rows through that
-index. `delete_matching_in_tx` deletes, in the caller's transaction, the rows that its predicate selects, a bounded
-page at a time, together with their owner keys. Owner type and ID are opaque, non-empty strings bounded to 512
-bytes each. They are routing metadata, not provider identity or domain state.
+ordering. Tito writes that secondary key in the same transaction as publication and removes it with the queue row.
+`scan_by_owner` pages one owner's rows through that index. `delete_matching_in_tx` deletes, in the caller's
+transaction, the rows that its predicate selects, a bounded page at a time, together with their owner keys. Owner
+type and ID are opaque, non-empty strings bounded to 512 bytes each. They are routing metadata, not provider identity
+or domain state.
 
 A partition worker keeps pulling while its pass has more rows: after a full page it pulls the next page at once. It
-starts its next pass at once after a pass that finished at least one row (acknowledged, rescheduled or advanced), and
-waits its poll interval only after a pass that finished none or a failed pull. `ClusterWorkerConfig::new` polls every
-500 ms and exposes `poll_interval`.
+starts its next pass at once after a pass that acknowledged at least one row, and waits its poll interval or until
+`next_due_at` only after a pass that finished none or a failed pull. `ClusterWorkerConfig::new` polls every 500 ms and
+exposes `poll_interval`.
 
 Workers supervise each handler with a ten-minute timeout by default. Configure `handler_timeout` when a workload has a different bounded execution contract; the timeout is executor protection and never changes queue state or provider policy.
 Worker shutdown stops new pulls and handler starts, then drains every handler that already started
@@ -715,10 +656,10 @@ tito:{queue}:cluster:partitions:{partition:04}
 ```
 
 A queue event is stored as JSON with camelCase field names: `id`, `key`, an optional `owner` (`{"type": …, "id": …}`),
-`payload` and `timestamp`. Events and owners reject unknown fields, so a row with a `status` or `processedAt` field
-fails to read. `timestamp`, heartbeats and lease ages are signed UTC epoch milliseconds. An event id is its
-publication time in microseconds, zero-padded to 20 digits, then a hyphen and a UUID; `created_at_millis()` reads
-that prefix as milliseconds.
+`payload` and `timestamp`. Events and owners tolerate unknown fields for rolling upgrades while still failing closed on
+missing required fields or wrong field types. `timestamp` and cluster heartbeats are signed UTC epoch milliseconds,
+and lease expiry uses monotonic `Instant` checks locally. An event id is its publication time in microseconds,
+zero-padded to 20 digits, then a hyphen and a UUID; `created_at_millis()` reads that prefix as milliseconds.
 
 ## Verification
 
@@ -750,6 +691,8 @@ Application-level primary-commit response loss, provider effects, backup and res
 application's complete-suite responsibility against the exact released Tito version.
 
 ## Release notes
+
+0.22.0 removes TiDB row storage, projected reads, and the TiDB DAG coprocessor (`TitoStorage`, `TitoModelTrait::storage()`, `read_fields*`, `row.rs`, `coprocessor.rs`), keeping `BatchCommands` multi-scan batching in `BatchClient`; keeps the queue strictly minimal (`publish`/`publish_in_tx`, `pull`, `ack`/`ack_in_tx` only, removing `QueueHandlerOutcome`, `reschedule`, `advance`, `replace_pending`, and `QueueEvent::rescheduled`); adds `PartitionQueueMetrics` on `ClusterWorkerConfig`; drives cluster leases from PD's `start_physical_ms` clock and monotonic local `Instant` checks; computes remembered index entries lazily on `update`/`remove` (parsing JSON only when `Part` indexes exist); raises `SHARED_FENCE_KEYS` from 16 to 64; and removes `deny_unknown_fields` from `QueueOwner` and `QueueEvent` for rolling upgrades.
 
 0.20.0 adds row storage and projected reads: `TitoModelTrait::storage()`, `TitoStorage`, `read_fields`,
 `read_fields_maybe` and `read_many_fields`. A unique index may hold `KeysOnly` entries, which keep the record id,

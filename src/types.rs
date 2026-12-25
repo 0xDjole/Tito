@@ -5,6 +5,7 @@ use serde::Serialize;
 use std::future::Future;
 use std::ops::Range;
 use std::time::Duration;
+use tikv_client::{Timestamp, TimestampExt};
 use uuid::Uuid;
 
 pub trait TitoModelConstraints:
@@ -88,6 +89,10 @@ pub(crate) use sealed::Sealed;
 pub trait TitoTransaction: Send + Sync {
     fn start_version(&self) -> u64;
 
+    fn start_physical_ms(&self) -> i64 {
+        Timestamp::from_version(self.start_version()).physical
+    }
+
     async fn get<K: AsRef<[u8]> + Send>(&self, key: K) -> Result<Option<TitoValue>, TitoError>;
 
     /// Read full keys under one application-private prefix in this transaction.
@@ -169,12 +174,6 @@ pub enum TitoIndexBound {
     Excluded(Vec<TitoIndexField>),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TitoStorage {
-    Json,
-    Row { table_id: i64 },
-}
-
 pub trait TitoModelTrait {
     fn indexes(&self) -> Vec<TitoIndex>;
     fn table() -> String;
@@ -182,10 +181,6 @@ pub trait TitoModelTrait {
 
     fn key_prefix() -> String {
         format!("table:{}", Self::table())
-    }
-
-    fn storage() -> TitoStorage {
-        TitoStorage::Json
     }
 }
 

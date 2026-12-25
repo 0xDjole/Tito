@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use futures::future::BoxFuture;
@@ -11,9 +10,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::{sleep, timeout};
 
-use super::worker::{
-    apply_handler_outcome, execute_handler, handler_outcome_or_log, DEFAULT_HANDLER_TIMEOUT,
-};
+use super::worker::{execute_handler, handler_succeeded, DEFAULT_HANDLER_TIMEOUT};
 use super::{
     duration_millis, Queue, QueueEvent, QueueHandlerResult, QueueNotification, QueuePullCursor,
 };
@@ -21,6 +18,36 @@ use crate::key_encoder::encode_index_string;
 use crate::types::{Sealed, TitoEngine, TitoTransaction, PARTITION_DIGITS};
 use crate::utils::sanitize_json_error;
 use crate::TitoError;
+
+#[derive(Clone, Debug, Default)]
+pub struct PartitionQueueMetrics(Arc<std::sync::Mutex<BTreeMap<u32, Option<i64>>>>);
+
+impl PartitionQueueMetrics {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn oldest_due_snapshot(&self) -> BTreeMap<u32, Option<i64>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn record(&self, partition: u32, oldest_due_ms: Option<i64>) {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(partition, oldest_due_ms);
+    }
+
+    pub(crate) fn clear(&self, partition: u32) {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&partition);
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ClusterWorkerConfig {
@@ -30,6 +57,7 @@ pub struct ClusterWorkerConfig {
     pub handler_timeout: Duration,
     pub lease_ttl: Duration,
     pub stale_node_ttl: Duration,
+    pub metrics: Option<PartitionQueueMetrics>,
 }
 
 impl ClusterWorkerConfig {
@@ -41,6 +69,7 @@ impl ClusterWorkerConfig {
             handler_timeout: DEFAULT_HANDLER_TIMEOUT,
             lease_ttl: Duration::from_secs(30),
             stale_node_ttl: Duration::from_secs(300),
+            metrics: None,
         }
     }
 
@@ -59,9 +88,9 @@ impl ClusterWorkerConfig {
         Self::new(format!("{base}:{boot_id}"))
     }
 
-    fn stop_after_millis(&self) -> i64 {
-        duration_millis(self.lease_ttl)
-            .saturating_sub(duration_millis(self.heartbeat_interval).saturating_mul(2))
+    fn stop_after_duration(&self) -> Option<Duration> {
+        let two_heartbeats = self.heartbeat_interval.saturating_mul(2);
+        (self.lease_ttl > two_heartbeats).then(|| self.lease_ttl - two_heartbeats)
     }
 }
 
@@ -214,7 +243,7 @@ impl<E: TitoEngine> Queue<E> {
                 async move {
                     let node = ClusterWorkerNode {
                         node_id: config.node_id.clone(),
-                        heartbeat_at: Utc::now().timestamp_millis(),
+                        heartbeat_at: tx.start_physical_ms(),
                     };
                     Self::put_json(&tx, &self.node_key(&config.node_id), &node).await?;
                     Ok::<_, TitoError>(node.heartbeat_at)
@@ -236,7 +265,7 @@ impl<E: TitoEngine> Queue<E> {
                 let config = config.clone();
                 let running_partitions = running_partitions.clone();
                 async move {
-                    let now = Utc::now().timestamp_millis();
+                    let now = tx.start_physical_ms();
                     let live_after = now.saturating_sub(duration_millis(config.lease_ttl));
                     let remove_before = now.saturating_sub(duration_millis(config.stale_node_ttl));
                     let nodes = self.read_cluster_nodes(&tx).await?;
@@ -316,8 +345,8 @@ impl<E: TitoEngine> Queue<E> {
             .transaction(|tx| {
                 let config = config.clone();
                 async move {
-                    let remove_before = Utc::now()
-                        .timestamp_millis()
+                    let remove_before = tx
+                        .start_physical_ms()
                         .saturating_sub(duration_millis(config.stale_node_ttl));
                     for node in self.read_cluster_nodes(&tx).await? {
                         if node.heartbeat_at < remove_before {
@@ -397,7 +426,7 @@ pub async fn run_cluster_worker<E, T, H>(
 where
     E: TitoEngine + 'static,
     T: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
-    H: Fn(QueueEvent<T>) -> BoxFuture<'static, QueueHandlerResult<T>>
+    H: Fn(QueueEvent<T>) -> BoxFuture<'static, QueueHandlerResult>
         + Clone
         + Send
         + Sync
@@ -418,7 +447,7 @@ pub async fn run_resumable_cluster_worker<E, T, H>(
 where
     E: TitoEngine + 'static,
     T: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
-    H: Fn(QueueEvent<T>) -> BoxFuture<'static, QueueHandlerResult<T>>
+    H: Fn(QueueEvent<T>) -> BoxFuture<'static, QueueHandlerResult>
         + Clone
         + Send
         + Sync
@@ -437,28 +466,27 @@ fn start_cluster_worker<E, T, H>(
 where
     E: TitoEngine + 'static,
     T: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
-    H: Fn(QueueEvent<T>) -> BoxFuture<'static, QueueHandlerResult<T>>
+    H: Fn(QueueEvent<T>) -> BoxFuture<'static, QueueHandlerResult>
         + Clone
         + Send
         + Sync
         + 'static,
 {
     tokio::spawn(async move {
-        let stop_after = config.stop_after_millis();
-        if stop_after <= 0 {
+        let Some(stop_after) = config.stop_after_duration() else {
             log::error!(
                 "Queue cluster worker {} needs a lease_ttl longer than two heartbeat intervals",
                 config.node_id
             );
             return;
-        }
+        };
         let mut shutdown = shutdown;
         let mut cluster_rx = tokio::select! {
             biased;
             _ = shutdown.recv() => return,
             rx = config.notification.listen_cluster(queue.config.name()) => rx,
         };
-        let heartbeat = Arc::new(AtomicI64::new(i64::MIN));
+        let heartbeat = Arc::new(std::sync::Mutex::new(None::<Instant>));
         let mut tasks = JoinSet::new();
         let mut workers = BTreeMap::<u32, PartitionWorker>::new();
         let mut announced_boot = false;
@@ -478,24 +506,30 @@ where
             }
             workers.retain(|_, worker| !worker.task.is_finished());
 
+            let attempt_started = Instant::now();
             let heartbeat_at = tokio::select! {
                 biased;
                 _ = shutdown.recv() => break,
                 heartbeat_at = queue.heartbeat_cluster_worker(&config) => heartbeat_at,
             };
             match heartbeat_at {
-                Ok(heartbeat_at) => {
+                Ok(_heartbeat_at) => {
                     if !announced_boot {
                         announced_boot = true;
                         config.notification.notify_cluster(queue.config.name());
                     }
-                    let previous = heartbeat.load(Ordering::Acquire);
-                    if Utc::now().timestamp_millis().saturating_sub(previous) >= stop_after {
+                    let expired = heartbeat
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .is_some_and(|previous| previous.elapsed() >= stop_after);
+                    if expired {
                         for worker in workers.values() {
                             let _ = worker.stop.send(true);
                         }
                     }
-                    heartbeat.store(heartbeat_at, Ordering::Release);
+                    *heartbeat
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(attempt_started);
                     let running = workers.keys().copied().collect::<BTreeSet<_>>();
                     let step = tokio::select! {
                         biased;
@@ -548,6 +582,15 @@ where
                 }
                 Err(error) => {
                     log::error!("Queue heartbeat failed for {}: {error}", config.node_id);
+                    let expired = heartbeat
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .is_some_and(|previous| previous.elapsed() >= stop_after);
+                    if expired {
+                        for worker in workers.values() {
+                            let _ = worker.stop.send(true);
+                        }
+                    }
                 }
             }
 
@@ -615,24 +658,41 @@ async fn next_wake(rx: &mut Option<mpsc::Receiver<()>>) {
     }
 }
 
+struct PartitionMetricsGuard {
+    metrics: Option<PartitionQueueMetrics>,
+    partition: u32,
+}
+
+impl Drop for PartitionMetricsGuard {
+    fn drop(&mut self) {
+        if let Some(metrics) = &self.metrics {
+            metrics.clear(self.partition);
+        }
+    }
+}
+
 async fn run_partition_worker<E, T, H>(
     queue: Arc<Queue<E>>,
     config: ClusterWorkerConfig,
     partition: u32,
     handler: H,
     mut stop: watch::Receiver<bool>,
-    heartbeat: Arc<AtomicI64>,
-    stop_after: i64,
+    heartbeat: Arc<std::sync::Mutex<Option<Instant>>>,
+    stop_after: Duration,
     resumable: bool,
 ) where
     E: TitoEngine + 'static,
     T: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
-    H: Fn(QueueEvent<T>) -> BoxFuture<'static, QueueHandlerResult<T>>
+    H: Fn(QueueEvent<T>) -> BoxFuture<'static, QueueHandlerResult>
         + Clone
         + Send
         + Sync
         + 'static,
 {
+    let _metrics_guard = PartitionMetricsGuard {
+        metrics: config.metrics.clone(),
+        partition,
+    };
     let mut rx = tokio::select! {
         biased;
         _ = stop.changed() => return,
@@ -641,6 +701,7 @@ async fn run_partition_worker<E, T, H>(
     let base_interval = config.notification.interval();
     let mut cursor: Option<QueuePullCursor> = None;
     let mut finished_in_pass = false;
+    let mut pass_had_failure = false;
 
     loop {
         if !partition_still_held(&stop, &heartbeat, stop_after) {
@@ -653,10 +714,17 @@ async fn run_partition_worker<E, T, H>(
             pull = queue.pull::<T>(partition, cursor.clone(), 50) => pull,
         };
 
+        let is_head = cursor.is_none();
         let wait = match pull {
             Ok(page) => {
                 cursor = page.next_cursor;
                 let next_due_at = page.next_due_at;
+                if is_head {
+                    pass_had_failure = false;
+                    if let Some(metrics) = &config.metrics {
+                        metrics.record(partition, page.oldest_due_at);
+                    }
+                }
                 for (storage_key, event) in page.events {
                     if !partition_still_held(&stop, &heartbeat, stop_after) {
                         return;
@@ -683,12 +751,26 @@ async fn run_partition_worker<E, T, H>(
                     } else {
                         handler_run.await
                     };
-                    if let Some(outcome) =
-                        handler_outcome_or_log(execution, &event, config.handler_timeout)
-                    {
-                        if apply_handler_outcome(&queue, &storage_key, &event, outcome).await {
-                            finished_in_pass = true;
+                    if handler_succeeded(execution, &event, config.handler_timeout) {
+                        match queue.ack(&storage_key).await {
+                            Ok(()) => finished_in_pass = true,
+                            Err(error) => {
+                                pass_had_failure = true;
+                                log::error!(
+                                    "Failed to acknowledge queue event {} at {}: {}",
+                                    event.id,
+                                    storage_key,
+                                    error
+                                );
+                            }
                         }
+                    } else {
+                        pass_had_failure = true;
+                    }
+                }
+                if cursor.is_none() && !pass_had_failure {
+                    if let Some(metrics) = &config.metrics {
+                        metrics.record(partition, None);
                     }
                 }
                 if cursor.is_some() || std::mem::take(&mut finished_in_pass) {
@@ -701,7 +783,13 @@ async fn run_partition_worker<E, T, H>(
                     .min(base_interval)
                 })
             }
-            Err(_) => base_interval,
+            Err(_) => {
+                pass_had_failure = true;
+                if let Some(metrics) = &config.metrics {
+                    metrics.clear(partition);
+                }
+                base_interval
+            }
         };
 
         tokio::select! {
@@ -722,14 +810,14 @@ async fn run_partition_worker<E, T, H>(
 
 fn partition_still_held(
     stop: &watch::Receiver<bool>,
-    heartbeat: &AtomicI64,
-    stop_after: i64,
+    heartbeat: &std::sync::Mutex<Option<Instant>>,
+    stop_after: Duration,
 ) -> bool {
     !*stop.borrow()
-        && Utc::now()
-            .timestamp_millis()
-            .saturating_sub(heartbeat.load(Ordering::Acquire))
-            < stop_after
+        && heartbeat
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some_and(|started| started.elapsed() < stop_after)
 }
 
 fn shutdown_requested(rx: &mut broadcast::Receiver<()>) -> bool {

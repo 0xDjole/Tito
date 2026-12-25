@@ -17,12 +17,13 @@ use crate::queue::test_engine::{
 };
 use crate::queue::{
     run_cluster_worker, ClusterPartitionAssignment, ClusterPartitions, ClusterWorkerConfig,
-    ClusterWorkerNode, Queue, QueueConfig, QueueEvent, QueueHandlerOutcome, QueueHandlerResult,
+    ClusterWorkerNode, PartitionQueueMetrics, Queue, QueueConfig, QueueEvent, QueueHandlerResult,
     QueueNotification,
 };
+use crate::types::TitoEngine;
 use crate::TitoError;
 
-type WorkRun = BoxFuture<'static, QueueHandlerResult<Work>>;
+type WorkRun = BoxFuture<'static, QueueHandlerResult>;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct Work {
@@ -97,6 +98,7 @@ fn node_config(node_id: &str) -> ClusterWorkerConfig {
         handler_timeout: Duration::from_secs(60),
         lease_ttl: Duration::from_secs(3),
         stale_node_ttl: Duration::from_secs(60),
+        metrics: None,
     }
 }
 
@@ -126,21 +128,39 @@ fn logging_handler(
         let log = log.clone();
         Box::pin(async move {
             log.push(node, &event, Moment::Started);
-            Ok(QueueHandlerOutcome::Acknowledge)
+            Ok(())
         })
     }
 }
 
 fn rescheduling_handler(
     node: &'static str,
+    queue: Arc<Queue<TiKVBackend>>,
     log: Log,
 ) -> impl Fn(QueueEvent<Work>) -> WorkRun + Clone + Send + Sync + 'static {
     move |event: QueueEvent<Work>| -> WorkRun {
+        let queue = queue.clone();
         let log = log.clone();
         Box::pin(async move {
             log.push(node, &event, Moment::Started);
             sleep(Duration::from_millis(20)).await;
-            Ok(QueueHandlerOutcome::Reschedule(event.rescheduled(now())))
+            queue
+                .engine
+                .transaction(|tx| {
+                    let queue = queue.clone();
+                    let event = event.clone();
+                    async move {
+                        if queue.ack_in_tx(&event, &tx).await? {
+                            let mut next = event.clone();
+                            next.pending_key = None;
+                            next.timestamp = now();
+                            queue.publish_in_tx(next, &tx).await?;
+                        }
+                        Ok::<_, TitoError>(())
+                    }
+                })
+                .await?;
+            Ok(())
         })
     }
 }
@@ -187,11 +207,20 @@ async fn heartbeat_of(queue: &Queue<TiKVBackend>, node_id: &str) -> Option<i64> 
     )
 }
 
+async fn pd_now_ms(queue: &Queue<TiKVBackend>) -> i64 {
+    use crate::types::TitoTransaction;
+    queue
+        .engine
+        .transaction(|tx| async move { Ok::<_, TitoError>(tx.start_physical_ms()) })
+        .await
+        .unwrap()
+}
+
 async fn wait_for_holder(queue: &Queue<TiKVBackend>, partition: u32, node_id: &str) -> i64 {
     timeout(Duration::from_secs(30), async {
         loop {
             if holder_of(queue, partition).await.as_deref() == Some(node_id) {
-                return now();
+                return pd_now_ms(queue).await;
             }
             sleep(Duration::from_millis(20)).await;
         }
@@ -265,9 +294,10 @@ async fn cluster_heartbeats_are_epoch_milliseconds_and_oversized_ages_saturate()
     let queue = cluster_queue(2).await;
     let config = node_config("node-a");
     let none = BTreeSet::new();
-    let before = now();
+    let before = pd_now_ms(&queue).await;
     let heartbeat_at = queue.heartbeat_cluster_worker(&config).await.unwrap();
-    assert!((before..=now()).contains(&heartbeat_at));
+    let after = pd_now_ms(&queue).await;
+    assert!((before..=after).contains(&heartbeat_at));
     assert_eq!(heartbeat_of(&queue, "node-a").await, Some(heartbeat_at));
     put_node(&queue, "node-dormant", 0).await;
 
@@ -431,7 +461,7 @@ async fn cluster_handover_waits_for_the_event_in_progress_and_the_next_holder_ru
                     release.notified().await;
                 }
                 log.push("node-a", &event, Moment::Finished);
-                Ok(QueueHandlerOutcome::Acknowledge)
+                Ok(())
             })
         }
     };
@@ -505,7 +535,7 @@ async fn cluster_server_whose_heartbeat_fails_stops_its_workers_before_another_t
     let holder_worker = run_cluster_worker(
         queue.clone(),
         holder.clone(),
-        rescheduling_handler("node-z", log.clone()),
+        rescheduling_handler("node-z", queue.clone(), log.clone()),
         shutdown,
     )
     .await;
@@ -514,7 +544,7 @@ async fn cluster_server_whose_heartbeat_fails_stops_its_workers_before_another_t
     let taker_worker = run_cluster_worker(
         queue.clone(),
         node_config("node-a"),
-        rescheduling_handler("node-a", log.clone()),
+        rescheduling_handler("node-a", queue.clone(), log.clone()),
         shutdown,
     )
     .await;
@@ -571,7 +601,7 @@ async fn cluster_cleanly_stopped_server_hands_its_partitions_to_the_next_step_of
     assert_eq!(holder_of(&queue, 0).await.as_deref(), Some("node-z"));
 
     stop(stop_holder, holder_worker).await;
-    let stopped_at = now();
+    let stopped_at = pd_now_ms(&queue).await;
     assert_eq!(heartbeat_of(&queue, "node-z").await, None);
     assert_ne!(holder_of(&queue, 0).await.as_deref(), Some("node-z"));
     let taken_at = wait_for_holder(&queue, 0, "node-a").await;
@@ -625,20 +655,37 @@ async fn cluster_worker_runs_a_chain_of_advances_without_waiting_its_poll_interv
         poll_interval: Duration::from_secs(60 * 60),
     };
     let handler = {
+        let queue = queue.clone();
         let log = log.clone();
         let done = done.clone();
         move |event: QueueEvent<Work>| -> WorkRun {
+            let queue = queue.clone();
             let log = log.clone();
             let done = done.clone();
             Box::pin(async move {
                 log.push("node-a", &event, Moment::Started);
                 if event.payload.step < 5 {
-                    let mut next = event.rescheduled(now());
-                    next.payload.step += 1;
-                    return Ok(QueueHandlerOutcome::Advance(next));
+                    queue
+                        .engine
+                        .transaction(|tx| {
+                            let queue = queue.clone();
+                            let event = event.clone();
+                            async move {
+                                if queue.ack_in_tx(&event, &tx).await? {
+                                    let mut next = event.clone();
+                                    next.pending_key = None;
+                                    next.timestamp = now();
+                                    next.payload.step += 1;
+                                    queue.publish_in_tx(next, &tx).await?;
+                                }
+                                Ok::<_, TitoError>(())
+                            }
+                        })
+                        .await?;
+                    return Ok(());
                 }
                 done.notify_one();
-                Ok(QueueHandlerOutcome::Acknowledge)
+                Ok(())
             })
         }
     };
@@ -714,17 +761,33 @@ async fn cluster_event_that_ran_on_two_servers_and_advanced_on_both_ends_with_on
         .await
         .unwrap();
     let handler = {
+        let queue = queue.clone();
         let started = started.clone();
         let release = release.clone();
         move |event: QueueEvent<Work>| -> WorkRun {
+            let queue = queue.clone();
             let started = started.clone();
             let release = release.clone();
             Box::pin(async move {
                 started.notify_one();
                 release.notified().await;
-                let mut next = event.rescheduled(now() + 60 * 60 * 1_000);
-                next.payload.step += 1;
-                Ok(QueueHandlerOutcome::Advance(next))
+                queue
+                    .engine
+                    .transaction(|tx| {
+                        let queue = queue.clone();
+                        let event = event.clone();
+                        async move {
+                            if queue.ack_in_tx(&event, &tx).await? {
+                                let mut next = event.clone();
+                                next.pending_key = None;
+                                next.timestamp = now() + 60 * 60 * 1_000;
+                                next.payload.step += 1;
+                                queue.publish_in_tx(next, &tx).await?;
+                            }
+                            Ok::<_, TitoError>(())
+                        }
+                    })
+                    .await
             })
         }
     };
@@ -734,15 +797,29 @@ async fn cluster_event_that_ran_on_two_servers_and_advanced_on_both_ends_with_on
         .await
         .expect("node-a starts the event");
 
-    let (storage_key, delivered) = queue
+    let (storage_key, mut delivered) = queue
         .pull::<Work>(0, None, 10)
         .await
         .unwrap()
         .events
         .remove(0);
-    let mut successor = delivered.rescheduled(now() + 60 * 60 * 1_000);
-    successor.payload.step += 1;
-    queue.advance(&storage_key, successor).await.unwrap();
+    delivered.pending_key = Some(storage_key);
+    queue
+        .engine
+        .transaction(|tx| {
+            let queue = queue.clone();
+            let delivered = delivered.clone();
+            async move {
+                assert!(queue.ack_in_tx(&delivered, &tx).await?);
+                let mut successor = delivered.clone();
+                successor.pending_key = None;
+                successor.timestamp = now() + 60 * 60 * 1_000;
+                successor.payload.step += 1;
+                queue.publish_in_tx(successor, &tx).await
+            }
+        })
+        .await
+        .unwrap();
     release.notify_one();
     stop(stop_tx, worker).await;
 
@@ -782,7 +859,7 @@ async fn cluster_worker_contains_handler_panic_and_redelivers_pending_invocation
                     panic!("simulated cluster handler panic");
                 }
                 processed.notify_one();
-                Ok(QueueHandlerOutcome::Acknowledge)
+                Ok(())
             })
         }
     };
@@ -829,7 +906,7 @@ async fn cluster_worker_shutdown_drains_its_started_handler_and_gives_its_partit
                 log.push("node-a", &event, Moment::Started);
                 started.notify_one();
                 release.notified().await;
-                Ok(QueueHandlerOutcome::Acknowledge)
+                Ok(())
             })
         }
     };
@@ -895,7 +972,7 @@ async fn cluster_worker_shutdown_bounds_a_blocked_handler_by_its_timeout() {
             Box::pin(async move {
                 started.notify_one();
                 std::future::pending::<()>().await;
-                Ok(QueueHandlerOutcome::Acknowledge)
+                Ok(())
             })
         }
     };
@@ -983,4 +1060,157 @@ async fn cluster_partition_worker_pulls_the_next_page_without_waiting_for_its_po
         .unwrap()
         .events
         .is_empty());
+}
+
+#[tokio::test]
+async fn partition_queue_metrics_records_head_due_retains_on_failure_and_clears_on_ack_and_drop() {
+    let queue = cluster_queue(1).await;
+    let metrics = PartitionQueueMetrics::new();
+    let due = now() - 5_000;
+    queue
+        .publish(work("work:metrics", "metrics", due))
+        .await
+        .unwrap();
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let failed_once = Arc::new(Notify::new());
+    let entered_second = Arc::new(Notify::new());
+    let release_second = Arc::new(Notify::new());
+    let acked = Arc::new(Notify::new());
+    let handler = {
+        let queue = queue.clone();
+        let attempts = attempts.clone();
+        let failed_once = failed_once.clone();
+        let entered_second = entered_second.clone();
+        let release_second = release_second.clone();
+        let acked = acked.clone();
+        move |event: QueueEvent<Work>| -> WorkRun {
+            let queue = queue.clone();
+            let attempts = attempts.clone();
+            let failed_once = failed_once.clone();
+            let entered_second = entered_second.clone();
+            let release_second = release_second.clone();
+            let acked = acked.clone();
+            Box::pin(async move {
+                let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+                if attempt == 0 {
+                    failed_once.notify_one();
+                    return Err(TitoError::Internal("first attempt fails".to_string()));
+                }
+                entered_second.notify_one();
+                release_second.notified().await;
+                queue
+                    .engine
+                    .transaction(|tx| {
+                        let queue = queue.clone();
+                        let event = event.clone();
+                        async move {
+                            assert!(queue.ack_in_tx(&event, &tx).await?);
+                            Ok::<_, TitoError>(())
+                        }
+                    })
+                    .await?;
+                acked.notify_one();
+                Ok(())
+            })
+        }
+    };
+
+    let mut config = node_config("metrics-node");
+    config.notification = QueueNotification::Polling {
+        poll_interval: Duration::from_millis(40),
+    };
+    config.metrics = Some(metrics.clone());
+    let (stop_tx, shutdown) = broadcast::channel(1);
+    let worker = run_cluster_worker(queue.clone(), config, handler, shutdown).await;
+
+    timeout(Duration::from_secs(15), failed_once.notified())
+        .await
+        .expect("first attempt failed");
+    timeout(Duration::from_secs(15), entered_second.notified())
+        .await
+        .expect("second attempt started");
+    assert_eq!(metrics.oldest_due_snapshot().get(&0).copied(), Some(Some(due)));
+
+    release_second.notify_one();
+    timeout(Duration::from_secs(15), acked.notified())
+        .await
+        .expect("second attempt acked in tx");
+    timeout(Duration::from_secs(15), async {
+        while metrics.oldest_due_snapshot().get(&0).copied() != Some(None) {
+            sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("metrics cleared oldest_due after ack pass");
+
+    stop(stop_tx, worker).await;
+    assert!(metrics.oldest_due_snapshot().is_empty());
+}
+
+#[tokio::test]
+async fn cluster_heartbeat_and_step_use_pd_clock_and_idempotent_ack_with_handler_publish() {
+    use crate::types::TitoTransaction;
+
+    let queue = cluster_queue(1).await;
+    let config = node_config("pd-clock-node");
+    let before = queue
+        .engine
+        .transaction(|tx| async move { Ok::<_, TitoError>(tx.start_physical_ms()) })
+        .await
+        .unwrap();
+    let heartbeat_at = queue.heartbeat_cluster_worker(&config).await.unwrap();
+    let after = queue
+        .engine
+        .transaction(|tx| async move { Ok::<_, TitoError>(tx.start_physical_ms()) })
+        .await
+        .unwrap();
+    assert!((before..=after).contains(&heartbeat_at));
+
+    let future_ts = after + 60_000;
+    queue
+        .publish(work("work:handoff", "step-0", after - 1_000))
+        .await
+        .unwrap();
+    let done = Arc::new(Notify::new());
+    let handler = {
+        let queue = queue.clone();
+        let done = done.clone();
+        move |event: QueueEvent<Work>| -> WorkRun {
+            let queue = queue.clone();
+            let done = done.clone();
+            Box::pin(async move {
+                queue
+                    .engine
+                    .transaction(|tx| {
+                        let queue = queue.clone();
+                        let event = event.clone();
+                        async move {
+                            if queue.ack_in_tx(&event, &tx).await? {
+                                let mut next = event.clone();
+                                next.pending_key = None;
+                                next.timestamp = future_ts;
+                                next.payload.step += 1;
+                                queue.publish_in_tx(next, &tx).await?;
+                            }
+                            Ok::<_, TitoError>(())
+                        }
+                    })
+                    .await?;
+                done.notify_one();
+                Ok(())
+            })
+        }
+    };
+    let (stop_tx, shutdown) = broadcast::channel(1);
+    let worker = run_cluster_worker(queue.clone(), config, handler, shutdown).await;
+    timeout(Duration::from_secs(15), done.notified())
+        .await
+        .expect("handler ran and republished");
+    stop(stop_tx, worker).await;
+
+    let pending = queue.scan_by_status::<Work>(None, 10).await.unwrap().events;
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].1.payload.step, 1);
+    assert_eq!(pending[0].1.timestamp, future_ts);
 }

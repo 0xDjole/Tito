@@ -3,17 +3,14 @@ use std::time::Duration;
 
 use futures::future::BoxFuture;
 use futures::FutureExt;
-use serde::de::DeserializeOwned;
-use serde::Serialize;
 use tokio::time::timeout;
 
-use super::{Queue, QueueEvent, QueueHandlerOutcome, QueueHandlerResult};
-use crate::types::TitoEngine;
+use super::{QueueEvent, QueueHandlerResult};
 
 pub(crate) const DEFAULT_HANDLER_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
-pub(crate) enum HandlerExecution<T> {
-    Finished(QueueHandlerResult<T>),
+pub(crate) enum HandlerExecution {
+    Finished(QueueHandlerResult),
     Panicked,
     TimedOut,
 }
@@ -23,10 +20,10 @@ pub(crate) async fn execute_handler<T, H>(
     storage_key: &str,
     mut event: QueueEvent<T>,
     handler_timeout: Duration,
-) -> HandlerExecution<T>
+) -> HandlerExecution
 where
     T: Send + 'static,
-    H: Fn(QueueEvent<T>) -> BoxFuture<'static, QueueHandlerResult<T>>,
+    H: Fn(QueueEvent<T>) -> BoxFuture<'static, QueueHandlerResult>,
 {
     event.pending_key = Some(storage_key.to_string());
     let handler_future = match catch_unwind(AssertUnwindSafe(|| handler(event))) {
@@ -46,13 +43,13 @@ where
     }
 }
 
-pub(crate) fn handler_outcome_or_log<T>(
-    execution: HandlerExecution<T>,
+pub(crate) fn handler_succeeded<T>(
+    execution: HandlerExecution,
     event: &QueueEvent<T>,
     handler_timeout: Duration,
-) -> Option<QueueHandlerOutcome<T>> {
+) -> bool {
     match execution {
-        HandlerExecution::Finished(Ok(outcome)) => Some(outcome),
+        HandlerExecution::Finished(Ok(())) => true,
         HandlerExecution::Finished(Err(error)) => {
             log::error!(
                 "Queue handler failed for event {} ({}); leaving it pending for redelivery: {}",
@@ -60,7 +57,7 @@ pub(crate) fn handler_outcome_or_log<T>(
                 event.key,
                 error
             );
-            None
+            false
         }
         HandlerExecution::Panicked => {
             log::error!(
@@ -68,7 +65,7 @@ pub(crate) fn handler_outcome_or_log<T>(
                 event.id,
                 event.key
             );
-            None
+            false
         }
         HandlerExecution::TimedOut => {
             log::error!(
@@ -76,35 +73,6 @@ pub(crate) fn handler_outcome_or_log<T>(
                 handler_timeout,
                 event.id,
                 event.key
-            );
-            None
-        }
-    }
-}
-
-pub(crate) async fn apply_handler_outcome<E, T>(
-    queue: &Queue<E>,
-    storage_key: &str,
-    event: &QueueEvent<T>,
-    outcome: QueueHandlerOutcome<T>,
-) -> bool
-where
-    E: TitoEngine,
-    T: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
-{
-    let result = match outcome {
-        QueueHandlerOutcome::Acknowledge => queue.ack(storage_key).await,
-        QueueHandlerOutcome::Reschedule(next) => queue.reschedule(storage_key, next).await,
-        QueueHandlerOutcome::Advance(next) => queue.advance(storage_key, next).await,
-    };
-    match result {
-        Ok(()) => true,
-        Err(error) => {
-            log::error!(
-                "Failed to apply queue outcome for event {} at {}: {}",
-                event.id,
-                storage_key,
-                error
             );
             false
         }

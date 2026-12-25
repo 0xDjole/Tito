@@ -53,28 +53,35 @@ async fn named_queue_transitions_and_clear_are_isolated() {
     a.publish(original.clone()).await.unwrap();
     b.publish(original.clone()).await.unwrap();
     let partition = a.partition_for_key(&original.key);
-    let a_key = a.pull::<Value>(partition, None, 10).await.unwrap().events[0]
-        .0
-        .clone();
+    let (a_key, mut a_event) = a.pull::<Value>(partition, None, 10).await.unwrap().events[0].clone();
     let b_key = b.pull::<Value>(partition, None, 10).await.unwrap().events[0]
         .0
         .clone();
     assert_ne!(a_key, b_key);
     assert!(a.ack(&b_key).await.is_err());
-    assert!(a
-        .reschedule(&b_key, original.rescheduled(10))
+    a_event.pending_key = Some(b_key.clone());
+    assert!(engine
+        .transaction(|tx| {
+            let a = a.clone();
+            let a_event = a_event.clone();
+            async move { a.ack_in_tx(&a_event, &tx).await }
+        })
         .await
         .is_err());
-    let mut advanced = original.rescheduled(20);
+    a_event.pending_key = Some(a_key.clone());
+    let mut advanced = original.clone();
+    advanced.timestamp = 20;
     advanced.payload = serde_json::json!({"page": 2});
-    assert!(a.advance(&b_key, advanced.clone()).await.is_err());
-    a.reschedule(&a_key, original.rescheduled(10))
-        .await
-        .unwrap();
-    let pending = a.scan_by_status::<Value>(None, 10).await.unwrap();
-    assert_eq!(pending.events.len(), 1);
-    assert_eq!(pending.events[0].1.timestamp, 10);
-    a.advance(&pending.events[0].0, advanced.clone())
+    engine
+        .transaction(|tx| {
+            let a = a.clone();
+            let a_event = a_event.clone();
+            let advanced = advanced.clone();
+            async move {
+                assert!(a.ack_in_tx(&a_event, &tx).await?);
+                a.publish_in_tx(advanced, &tx).await
+            }
+        })
         .await
         .unwrap();
     let pending = a.scan_by_owner::<Value>(&owner, None, 10).await.unwrap();
@@ -257,8 +264,10 @@ async fn guarded_pending_load_rebinds_only_the_exact_invocation_and_fences_repla
     assert!(scanned.pending_key.is_none());
     let stored = get_raw(&engine, &key).await.unwrap();
     let corrupt = engine.begin_transaction().await.unwrap();
+    let mut moved = event.clone();
+    moved.timestamp = 99;
     corrupt
-        .put(&key, serde_json::to_vec(&event.rescheduled(99)).unwrap())
+        .put(&key, serde_json::to_vec(&moved).unwrap())
         .await
         .unwrap();
     assert!(matches!(
@@ -294,7 +303,22 @@ async fn guarded_pending_load_rebinds_only_the_exact_invocation_and_fences_repla
         .await
         .unwrap()
         .unwrap();
-    queue.reschedule(&key, event.rescheduled(30)).await.unwrap();
+    let mut delivered = current.clone();
+    delivered.pending_key = Some(key.clone());
+    let mut next = event.clone();
+    next.timestamp = 30;
+    engine
+        .transaction(|tx| {
+            let queue = queue.clone();
+            let delivered = delivered.clone();
+            let next = next.clone();
+            async move {
+                assert!(queue.ack_in_tx(&delivered, &tx).await?);
+                queue.publish_in_tx(next, &tx).await
+            }
+        })
+        .await
+        .unwrap();
     assert!(matches!(
         stale.clone().commit().await,
         Err(TitoError::Retryable(_))

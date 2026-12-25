@@ -55,8 +55,8 @@ Every native case is mandatory:
 - guards on fence keys, which Tito only deletes (in TiKV a delete is a write: it leaves a Delete
   entry in the key's history until garbage collection, and reads never see it): a note with
   `Guard::Share` or `Guard::Update` in a transaction that writes conflicts at commit with an update
-  of its record, while index pages, scans and notes that find nothing add no guard; of 480 pairs of
-  transactions reading the same twenty records for share, 4 to 75 conflict; a changed name conflicts
+  of its record, while index pages, scans and notes that find nothing add no guard; of 960 pairs of
+  transactions reading the same twenty records for share, 3 to 35 conflict; a changed name conflicts
   with the saves that share it meanwhile and with nothing else; two reads for update of
   one record always conflict and the retry passes; a read for share and a read for update of one
   record commit together in either order; writers that read one record with `Guard::None` never
@@ -81,23 +81,6 @@ Every native case is mandatory:
   the abandoned transaction back with the client's lock cleanup on that key, no lock is left, the
   reads find nothing of the abandoned transaction, the create commits, and the committed primary is
   untouched;
-- projected reads of models kept as TiDB rows: the fields of a record agree with its full read in
-  one batch, floats, negative and unsigned integers, booleans, nulls and nested fields come back
-  exact, a missing record answers nothing and several records answer in the order asked; a
-  projected read answers its own transaction's create, update and remove, and a transaction that
-  began before another one's update keeps its snapshot; an edit after only a projected read is
-  refused, and an edit after a projected and a full read moves the unique entry: the old value stops
-  resolving and the new one finds the same record; a projected read for share conflicts with an
-  update of its record; five rows page through `scan_records` and an index in pages of two, an
-  index rebuilt from the rows holds the same records, and an index cursor is refused by the scan; a selected field the record lacks or a field of the wrong
-  type fails the read, overlapping, repeated or malformed fields and a JSON model are refused; a
-  projected read that meets a lock whose primary was never written passes it once its lifetime ends;
-  and after TiKV splits the region that holds four records between the second and the third, a
-  projected read of the four answers every one from the two new regions;
-- the bytes of a projected read stay flat while the record grows: through the relay, a full read
-  and a read of three fields each send one request, and after the record's reserved keys grow by
-  more than 400 KB the full read carries them while the projected read stays within 16 bytes of its
-  size before; the case prints the median bytes and the p50 and p95 latency of 200 reads of each;
 - unique indexes that hold only the record id: the entry holds the id as a JSON string, the id
   lookup and an id page find it, and a whole read of it is refused; a second holder is refused, two
   concurrent claims of one value conflict and the loser's retry ends in `UniqueViolation`; an edit

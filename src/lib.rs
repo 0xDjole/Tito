@@ -13,8 +13,6 @@ mod read;
 mod exact;
 pub use exact::{MAX_EXACT_BATCH_BYTES, MAX_EXACT_BATCH_KEYS};
 
-mod row;
-
 pub use read::{Batch, BatchAnswers, BatchRequests, Read};
 
 mod utils;
@@ -38,13 +36,13 @@ mod tito_tests;
 pub use error::TitoError;
 pub use types::{
     Guard, TitoEngine, TitoIndex, TitoIndexBound, TitoIndexField, TitoIndexFieldType,
-    TitoIndexValue, TitoModelTrait, TitoStorage, PARTITION_DIGITS,
+    TitoIndexValue, TitoModelTrait, PARTITION_DIGITS,
 };
 
 pub use queue::{
     queue_partition_for_key, run_cluster_worker, run_resumable_cluster_worker,
-    ClusterPartitionAssignment, ClusterPartitions, ClusterWorkerConfig, ClusterWorkerNode, Queue,
-    QueueConfig, QueueDeletePage, QueueEvent, QueueHandlerOutcome, QueueHandlerResult,
+    ClusterPartitionAssignment, ClusterPartitions, ClusterWorkerConfig, ClusterWorkerNode,
+    PartitionQueueMetrics, Queue, QueueConfig, QueueDeletePage, QueueEvent, QueueHandlerResult,
     QueueNotification, QueueNotifier, QueueOwner, QueueScanPage, MAX_QUEUE_EVENT_BYTES,
     MAX_QUEUE_OWNER_COMPONENT_BYTES,
 };

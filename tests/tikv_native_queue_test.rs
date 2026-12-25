@@ -9,8 +9,8 @@ use tito::backend::tikv::{TiKVBackend, TiKVTransaction};
 use tito::types::TitoTransaction;
 use tito::{
     run_cluster_worker, ClusterWorkerConfig, Guard, Queue, QueueConfig, QueueEvent,
-    QueueHandlerOutcome, QueueHandlerResult, QueueNotification, QueueOwner, TitoEngine, TitoError,
-    TitoIndex, TitoModel, TitoModelTrait,
+    QueueHandlerResult, QueueNotification, QueueOwner, TitoEngine, TitoError, TitoIndex, TitoModel,
+    TitoModelTrait,
 };
 use tokio::sync::{broadcast, Mutex, Notify};
 use uuid::Uuid;
@@ -40,7 +40,7 @@ struct NativeChange {
     value: i64,
 }
 
-type NativeHandlerFuture = BoxFuture<'static, QueueHandlerResult<NativeChange>>;
+type NativeHandlerFuture = BoxFuture<'static, QueueHandlerResult>;
 
 fn record_id(run_id: &str) -> String {
     format!("{run_id}-{}", Uuid::new_v4())
@@ -208,7 +208,7 @@ async fn native_a_queue_handler_acks_its_own_pending_row_inside_its_transaction(
                     .await
                     .push((event.pending_key.clone(), applied, pending, owned));
                 handled.notify_one();
-                Ok(QueueHandlerOutcome::Acknowledge)
+                Ok(())
             })
         };
         let (shutdown_tx, shutdown_rx) = broadcast::channel(1);

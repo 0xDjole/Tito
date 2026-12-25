@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashSet};
 
 pub(crate) const FENCE_KEY_PREFIX: &str = "fence:";
 
-pub(crate) const SHARED_FENCE_KEYS: u16 = 16;
+pub(crate) const SHARED_FENCE_KEYS: u16 = 64;
 
 const NAMES: &str = "";
 

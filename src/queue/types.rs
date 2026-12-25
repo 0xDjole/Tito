@@ -8,15 +8,8 @@ use crate::TitoError;
 
 pub const MAX_QUEUE_OWNER_COMPONENT_BYTES: usize = 512;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum QueueHandlerOutcome<T> {
-    Acknowledge,
-    Reschedule(QueueEvent<T>),
-    Advance(QueueEvent<T>),
-}
-
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct QueueOwner {
     pub r#type: String,
     pub id: String,
@@ -49,10 +42,10 @@ impl QueueOwner {
     }
 }
 
-pub type QueueHandlerResult<T> = Result<QueueHandlerOutcome<T>, TitoError>;
+pub type QueueHandlerResult = Result<(), TitoError>;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct QueueEvent<T> {
     pub id: String,
@@ -170,6 +163,7 @@ pub struct QueuePullPage<T> {
     pub events: Vec<(String, QueueEvent<T>)>,
     pub next_cursor: Option<QueuePullCursor>,
     pub next_due_at: Option<i64>,
+    pub oldest_due_at: Option<i64>,
 }
 
 impl<T: Serialize + DeserializeOwned + Clone + Send + Sync + 'static> QueueEvent<T> {
@@ -207,17 +201,6 @@ impl<T: Serialize + DeserializeOwned + Clone + Send + Sync + 'static> QueueEvent
             .and_then(|(micros, _)| micros.parse::<i64>().ok())
             .map(|micros| micros / 1_000)
             .unwrap_or(self.timestamp)
-    }
-
-    pub fn rescheduled(&self, timestamp: i64) -> Self {
-        Self {
-            id: self.id.clone(),
-            key: self.key.clone(),
-            owner: self.owner.clone(),
-            payload: self.payload.clone(),
-            timestamp,
-            pending_key: None,
-        }
     }
 }
 

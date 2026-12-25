@@ -1,15 +1,154 @@
-use super::{CachedRegion, Context, Coprocessor, MAX_RESPONSE_BYTES, REQUEST_TIMEOUT};
+use crate::error::TitoError;
 use crate::read::ScanRequest;
 use crate::types::TitoKvPair;
 use futures::{stream, StreamExt};
 use prost::Message;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Mutex;
+use std::time::Duration;
 use tonic::codegen::http::uri::PathAndQuery;
+use tonic::transport::{Channel, Endpoint};
 
+const GET_MEMBERS: &str = "/pdpb.PD/GetMembers";
+const GET_REGION: &str = "/pdpb.PD/GetRegion";
+const GET_STORE: &str = "/pdpb.PD/GetStore";
 const BATCH_COMMANDS: &str = "/tikvpb.Tikv/BatchCommands";
+
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_COMMANDS: usize = 256;
 const MAX_KEYS: usize = 1024;
 const MAX_PAGE: u32 = 201;
+
+#[derive(Clone, PartialEq, Message)]
+struct RegionEpoch {
+    #[prost(uint64, tag = "1")]
+    conf_ver: u64,
+    #[prost(uint64, tag = "2")]
+    version: u64,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct Peer {
+    #[prost(uint64, tag = "1")]
+    id: u64,
+    #[prost(uint64, tag = "2")]
+    store_id: u64,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct Region {
+    #[prost(uint64, tag = "1")]
+    id: u64,
+    #[prost(bytes = "vec", tag = "2")]
+    start_key: Vec<u8>,
+    #[prost(bytes = "vec", tag = "3")]
+    end_key: Vec<u8>,
+    #[prost(message, optional, tag = "4")]
+    region_epoch: Option<RegionEpoch>,
+    #[prost(message, repeated, tag = "5")]
+    peers: Vec<Peer>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct Context {
+    #[prost(uint64, tag = "1")]
+    region_id: u64,
+    #[prost(message, optional, tag = "2")]
+    region_epoch: Option<RegionEpoch>,
+    #[prost(message, optional, tag = "3")]
+    peer: Option<Peer>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct RequestHeader {
+    #[prost(uint64, tag = "1")]
+    cluster_id: u64,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct PdError {
+    #[prost(int32, tag = "1")]
+    r#type: i32,
+    #[prost(string, tag = "2")]
+    message: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct ResponseHeader {
+    #[prost(uint64, tag = "1")]
+    cluster_id: u64,
+    #[prost(message, optional, tag = "2")]
+    error: Option<PdError>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct Member {
+    #[prost(string, tag = "1")]
+    name: String,
+    #[prost(uint64, tag = "2")]
+    member_id: u64,
+    #[prost(string, repeated, tag = "4")]
+    client_urls: Vec<String>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct GetMembersRequest {
+    #[prost(message, optional, tag = "1")]
+    header: Option<RequestHeader>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct GetMembersResponse {
+    #[prost(message, optional, tag = "1")]
+    header: Option<ResponseHeader>,
+    #[prost(message, repeated, tag = "2")]
+    members: Vec<Member>,
+    #[prost(message, optional, tag = "3")]
+    leader: Option<Member>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct GetRegionRequest {
+    #[prost(message, optional, tag = "1")]
+    header: Option<RequestHeader>,
+    #[prost(bytes = "vec", tag = "2")]
+    region_key: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct GetRegionResponse {
+    #[prost(message, optional, tag = "1")]
+    header: Option<ResponseHeader>,
+    #[prost(message, optional, tag = "2")]
+    region: Option<Region>,
+    #[prost(message, optional, tag = "3")]
+    leader: Option<Peer>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct Store {
+    #[prost(uint64, tag = "1")]
+    id: u64,
+    #[prost(string, tag = "2")]
+    address: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct GetStoreRequest {
+    #[prost(message, optional, tag = "1")]
+    header: Option<RequestHeader>,
+    #[prost(uint64, tag = "2")]
+    store_id: u64,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct GetStoreResponse {
+    #[prost(message, optional, tag = "1")]
+    header: Option<ResponseHeader>,
+    #[prost(message, optional, tag = "2")]
+    store: Option<Store>,
+}
 
 #[derive(Clone, PartialEq, Message)]
 struct Outbound {
@@ -89,6 +228,88 @@ struct Pair {
     key: Vec<u8>,
     #[prost(bytes = "vec", tag = "3")]
     value: Vec<u8>,
+}
+
+#[derive(Clone)]
+struct CachedRegion {
+    id: u64,
+    start_key: Vec<u8>,
+    end_key: Vec<u8>,
+    epoch: RegionEpoch,
+    leader: Peer,
+}
+
+impl CachedRegion {
+    fn holds(&self, key: &[u8]) -> bool {
+        self.start_key.as_slice() <= key
+            && (self.end_key.is_empty() || key < self.end_key.as_slice())
+    }
+}
+
+#[derive(Clone)]
+struct Pd {
+    cluster_id: u64,
+    channel: Channel,
+}
+
+#[derive(Default)]
+struct Routes {
+    pd: Option<Pd>,
+    regions: BTreeMap<Vec<u8>, CachedRegion>,
+    stores: HashMap<u64, Channel>,
+}
+
+pub(crate) struct BatchClient {
+    endpoints: Vec<String>,
+    routes: Mutex<Routes>,
+}
+
+fn url(endpoint: &str) -> String {
+    if endpoint.starts_with("http://") || endpoint.starts_with("https://") {
+        endpoint.to_string()
+    } else {
+        format!("http://{endpoint}")
+    }
+}
+
+fn channel(endpoint: &str) -> Result<Channel, TitoError> {
+    let endpoint = Endpoint::from_shared(url(endpoint)).map_err(|error| {
+        TitoError::ConnectionFailed(format!("Invalid TiKV endpoint '{endpoint}': {error}"))
+    })?;
+    Ok(endpoint
+        .tcp_keepalive(Some(Duration::from_secs(10)))
+        .keep_alive_timeout(Duration::from_secs(3))
+        .connect_lazy())
+}
+
+async fn unary<Q, R>(channel: &Channel, path: &'static str, request: Q) -> Result<R, tonic::Status>
+where
+    Q: Message + Send + 'static,
+    R: Message + Default + Send + 'static,
+{
+    let mut grpc =
+        tonic::client::Grpc::new(channel.clone()).max_decoding_message_size(MAX_RESPONSE_BYTES);
+    grpc.ready()
+        .await
+        .map_err(|error| tonic::Status::unavailable(error.to_string()))?;
+    let mut request = tonic::Request::new(request);
+    request.set_timeout(REQUEST_TIMEOUT);
+    let codec = tonic::codec::ProstCodec::<Q, R>::default();
+    Ok(grpc
+        .unary(request, PathAndQuery::from_static(path), codec)
+        .await?
+        .into_inner())
+}
+
+fn pd_failed(what: &str, error: impl std::fmt::Display) -> TitoError {
+    TitoError::ConnectionFailed(format!("PD {what} failed: {error}"))
+}
+
+fn header_error(header: &Option<ResponseHeader>) -> Option<String> {
+    header
+        .as_ref()
+        .and_then(|header| header.error.as_ref())
+        .map(|error| error.message.clone())
 }
 
 fn boundary(encoded: &[u8]) -> Option<Vec<u8>> {
@@ -182,7 +403,176 @@ fn accept(
     Some(())
 }
 
-impl Coprocessor {
+impl BatchClient {
+    pub(crate) fn new(endpoints: Vec<String>) -> Self {
+        Self {
+            endpoints,
+            routes: Mutex::new(Routes::default()),
+        }
+    }
+
+    fn routes(&self) -> std::sync::MutexGuard<'_, Routes> {
+        self.routes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    async fn members(endpoint: &str) -> Result<(Channel, GetMembersResponse), TitoError> {
+        let channel = channel(endpoint)?;
+        let members: GetMembersResponse =
+            unary(&channel, GET_MEMBERS, GetMembersRequest::default())
+                .await
+                .map_err(|error| pd_failed("member lookup", error))?;
+        if let Some(error) = header_error(&members.header) {
+            return Err(pd_failed("member lookup", error));
+        }
+        Ok((channel, members))
+    }
+
+    async fn pd(&self) -> Result<Pd, TitoError> {
+        if let Some(pd) = self.routes().pd.clone() {
+            return Ok(pd);
+        }
+        let mut last = pd_failed("connection", "no endpoint answered");
+        for endpoint in &self.endpoints {
+            let (channel, members) = match Self::members(endpoint).await {
+                Ok(answer) => answer,
+                Err(error) => {
+                    last = error;
+                    continue;
+                }
+            };
+            let cluster_id = members
+                .header
+                .as_ref()
+                .map(|header| header.cluster_id)
+                .unwrap_or_default();
+            let Some(leader) = members.leader else {
+                last = pd_failed("member lookup", "no leader");
+                continue;
+            };
+            let channel = match leader
+                .client_urls
+                .iter()
+                .any(|leader| *leader == url(endpoint))
+            {
+                true => channel,
+                false => match leader.client_urls.first() {
+                    Some(leader) => Self::members(leader).await?.0,
+                    None => {
+                        last = pd_failed("member lookup", "a leader without a URL");
+                        continue;
+                    }
+                },
+            };
+            let pd = Pd {
+                cluster_id,
+                channel,
+            };
+            self.routes().pd = Some(pd.clone());
+            return Ok(pd);
+        }
+        Err(last)
+    }
+
+    async fn ask_pd<Q, R>(
+        &self,
+        path: &'static str,
+        request: impl Fn(RequestHeader) -> Q,
+    ) -> Result<R, TitoError>
+    where
+        Q: Message + Send + 'static,
+        R: Message + Default + Send + 'static,
+    {
+        let mut failure = pd_failed("request", "not sent");
+        for _ in 0..2 {
+            let pd = self.pd().await?;
+            let header = RequestHeader {
+                cluster_id: pd.cluster_id,
+            };
+            match unary(&pd.channel, path, request(header)).await {
+                Ok(answer) => return Ok(answer),
+                Err(error) => {
+                    self.routes().pd = None;
+                    failure = pd_failed(path, error);
+                }
+            }
+        }
+        Err(failure)
+    }
+
+    async fn region(&self, key: &[u8]) -> Result<CachedRegion, TitoError> {
+        let encoded: Vec<u8> = tikv_client::Key::from(key.to_vec()).to_encoded().into();
+        {
+            let routes = self.routes();
+            if let Some((_, region)) = routes.regions.range(..=encoded.clone()).next_back() {
+                if region.holds(&encoded) {
+                    return Ok(region.clone());
+                }
+            }
+        }
+        let answer: GetRegionResponse = self
+            .ask_pd(GET_REGION, |header| GetRegionRequest {
+                header: Some(header),
+                region_key: encoded.clone(),
+            })
+            .await?;
+        if let Some(error) = header_error(&answer.header) {
+            return Err(pd_failed("region lookup", error));
+        }
+        let (Some(region), Some(leader)) = (answer.region, answer.leader) else {
+            return Err(TitoError::Retryable(
+                "PD knows no region with a leader for a batch read".to_string(),
+            ));
+        };
+        let cached = CachedRegion {
+            id: region.id,
+            start_key: region.start_key,
+            end_key: region.end_key,
+            epoch: region.region_epoch.unwrap_or_default(),
+            leader,
+        };
+        let mut routes = self.routes();
+        routes.regions.retain(|_, held| {
+            let before = !held.end_key.is_empty() && held.end_key <= cached.start_key;
+            let after = !cached.end_key.is_empty() && cached.end_key <= held.start_key;
+            before || after
+        });
+        routes
+            .regions
+            .insert(cached.start_key.clone(), cached.clone());
+        Ok(cached)
+    }
+
+    async fn store(&self, store_id: u64) -> Result<Channel, TitoError> {
+        if let Some(channel) = self.routes().stores.get(&store_id) {
+            return Ok(channel.clone());
+        }
+        let answer: GetStoreResponse = self
+            .ask_pd(GET_STORE, |header| GetStoreRequest {
+                header: Some(header),
+                store_id,
+            })
+            .await?;
+        if let Some(error) = header_error(&answer.header) {
+            return Err(pd_failed("store lookup", error));
+        }
+        let store = answer
+            .store
+            .ok_or_else(|| pd_failed("store lookup", format!("no store {store_id}")))?;
+        let channel = channel(&store.address)?;
+        self.routes().stores.insert(store_id, channel.clone());
+        Ok(channel)
+    }
+
+    fn forget_region(&self, id: u64) {
+        self.routes().regions.retain(|_, region| region.id != id);
+    }
+
+    fn forget_store(&self, id: u64) {
+        self.routes().stores.remove(&id);
+    }
+
     async fn mixed_store(
         &self,
         store_id: u64,

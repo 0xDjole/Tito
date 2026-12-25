@@ -1,6 +1,6 @@
 use crate::{
     backend::tikv::{TiKVBackend, TiKVTransaction},
-    base::{check_cursor, decode_cursor, encode_cursor, noted, utf8_key},
+    base::{check_cursor, decode_cursor, encode_cursor, noted_raw, utf8_key},
     error::TitoError,
     index,
     read::{scan_rows, Found, Noted, Read, Request, ScanRequest},
@@ -145,8 +145,8 @@ impl<E: TitoEngine, T: TitoModelConstraints> IndexQueryBuilder<E, T> {
 
     pub fn read(&self) -> Read<TitoPaginated<T>> {
         self.page(true, |key, value, primaries| {
-            let record = index::record::<T>(key, value, false, primaries)?;
-            let record_note = noted(&record)?;
+            let (record, bytes) = index::record::<T>(key, value, false, primaries)?;
+            let record_note = noted_raw::<T>(record.id(), bytes);
             Ok((record, Some(record_note)))
         })
     }

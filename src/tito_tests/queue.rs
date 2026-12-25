@@ -15,13 +15,13 @@ use crate::queue::test_engine::{
     get_raw, keys_with_prefix, native_engine, put_raw, unique_queue_name,
 };
 use crate::queue::{
-    run_cluster_worker, ClusterWorkerConfig, Queue, QueueConfig, QueueEvent, QueueHandlerOutcome,
-    QueueHandlerResult, QueueNotification, QueueOwner,
+    run_cluster_worker, ClusterWorkerConfig, Queue, QueueConfig, QueueEvent, QueueHandlerResult,
+    QueueNotification, QueueOwner,
 };
 use crate::types::{TitoEngine, TitoTransaction, PARTITION_DIGITS};
 use crate::{encode_index_integer, queue_partition_for_key, TitoError};
 
-type PayloadRun = BoxFuture<'static, QueueHandlerResult<Payload>>;
+type PayloadRun = BoxFuture<'static, QueueHandlerResult>;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct Payload {
@@ -93,6 +93,7 @@ fn worker_config(node_id: &str) -> ClusterWorkerConfig {
         handler_timeout: Duration::from_secs(60),
         lease_ttl: Duration::from_secs(10),
         stale_node_ttl: Duration::from_secs(60),
+        metrics: None,
     }
 }
 
@@ -190,12 +191,6 @@ async fn queue_rows_store_exactly_their_id_key_owner_payload_and_signed_timestam
         .unwrap()
         .1;
     assert_eq!(read_native.created_at_millis(), 1_700_000_000_123);
-    assert_eq!(
-        read_native
-            .rescheduled(1_700_000_000_987)
-            .created_at_millis(),
-        1_700_000_000_123
-    );
 }
 
 #[tokio::test]
@@ -283,35 +278,79 @@ async fn queue_signed_millisecond_due_times_are_reachable_ordered_paged_and_neve
 }
 
 #[tokio::test]
-async fn queue_rows_of_an_older_shape_fail_closed_without_acknowledgement_or_replacement() {
+async fn queue_rows_tolerate_unknown_fields_and_fail_closed_on_missing_or_wrong_typed_fields() {
     let engine = native_engine().await;
-    let canonical = serde_json::to_value(queue_event("legacy", "entry:legacy", 123)).unwrap();
-    let mut variants = Vec::new();
+    let canonical = serde_json::to_value(
+        queue_event("tolerant", "entry:tolerant", 123)
+            .with_owner(QueueOwner::new("store", "store-1").unwrap()),
+    )
+    .unwrap();
+
+    for mut variant in [
+        canonical.clone(),
+        {
+            let mut v = canonical.clone();
+            v["status"] = json!({"type": "pending"});
+            v["extraField"] = json!("ignored-on-rolling-upgrade");
+            v
+        },
+        {
+            let mut v = canonical.clone();
+            v["owner"] = json!({"type": "store", "id": "store-1", "extraOwnerField": 42});
+            v
+        },
+    ] {
+        let queue = named_queue(&engine, 1);
+        let key = pending_key(&queue, 0, 123, 0, "tolerant");
+        let bytes = serde_json::to_vec(&variant).unwrap();
+        put_raw(&engine, &key, bytes).await;
+
+        let decoded = serde_json::from_value::<QueueEvent<Payload>>(variant.take()).unwrap();
+        assert_eq!(decoded.id, "tolerant");
+        assert_eq!(decoded.key, "entry:tolerant");
+        assert_eq!(decoded.timestamp, 123);
+        assert_eq!(
+            decoded.owner,
+            Some(QueueOwner::new("store", "store-1").unwrap())
+        );
+
+        let scanned = queue.scan_by_status::<Payload>(None, 10).await.unwrap();
+        assert_eq!(scanned.events.len(), 1);
+        assert_eq!(scanned.events[0].1, decoded);
+
+        let pulled = queue.pull::<Payload>(0, None, 10).await.unwrap();
+        assert_eq!(pulled.events.len(), 1);
+        queue.ack(&key).await.unwrap();
+        assert!(keys_with_prefix(&engine, &queue_prefix(&queue))
+            .await
+            .is_empty());
+    }
+
+    let mut invalid_variants = Vec::new();
+    for missing_field in ["id", "key", "payload", "timestamp"] {
+        let mut variant = canonical.clone();
+        variant.as_object_mut().unwrap().remove(missing_field);
+        invalid_variants.push(variant);
+    }
     for (field, value) in [
-        ("status", json!({"type": "pending"})),
-        ("status", json!("pending")),
-        ("state", json!("pending")),
-        ("processedAt", json!(123)),
+        ("id", json!(123)),
+        ("key", json!(false)),
+        ("timestamp", json!("123")),
         ("owner", json!({"kind": "store", "id": "store-1"})),
-        (
-            "owner",
-            json!({"type": "store", "kind": "store", "id": "store-1"}),
-        ),
+        ("owner", json!("store-1")),
     ] {
         let mut variant = canonical.clone();
         variant[field] = value;
-        variants.push(variant);
+        invalid_variants.push(variant);
     }
 
-    for variant in variants {
+    for variant in invalid_variants {
         let queue = named_queue(&engine, 1);
-        let key = pending_key(&queue, 0, 123, 0, "legacy");
+        let key = pending_key(&queue, 0, 123, 0, "tolerant");
         let bytes = serde_json::to_vec(&variant).unwrap();
         put_raw(&engine, &key, bytes.clone()).await;
-        let mut advanced = queue_event("legacy", "entry:legacy", 456);
-        advanced.payload = payload("advanced");
 
-        assert!(serde_json::from_value::<QueueEvent<Payload>>(variant.clone()).is_err());
+        assert!(serde_json::from_value::<QueueEvent<Payload>>(variant).is_err());
         assert!(matches!(
             queue.scan_by_status::<Payload>(None, 10).await,
             Err(TitoError::DeserializationFailed(_))
@@ -324,16 +363,6 @@ async fn queue_rows_of_an_older_shape_fail_closed_without_acknowledgement_or_rep
             .is_empty());
         assert!(matches!(
             queue.ack(&key).await,
-            Err(TitoError::DeserializationFailed(_))
-        ));
-        assert!(matches!(
-            queue
-                .reschedule(&key, queue_event("legacy", "entry:legacy", 456))
-                .await,
-            Err(TitoError::DeserializationFailed(_))
-        ));
-        assert!(matches!(
-            queue.advance(&key, advanced).await,
             Err(TitoError::DeserializationFailed(_))
         ));
         assert_eq!(get_raw(&engine, &key).await, Some(bytes));
@@ -465,116 +494,63 @@ async fn queue_pull_leaves_malformed_rows_in_place_and_passes_a_full_page_of_the
 }
 
 #[tokio::test]
-async fn queue_reschedule_and_advance_refuse_identity_and_payload_changes_without_writing() {
-    let engine = native_engine().await;
-    let queue = named_queue(&engine, 1);
-    let owner = QueueOwner::new("store", "original-owner").unwrap();
-    let now = Utc::now().timestamp_millis();
-    queue
-        .publish(queue_event("refused", "entry:refused", now - 1).with_owner(owner.clone()))
-        .await
-        .unwrap();
-    let (storage_key, current) = only_pending(&queue).await;
-    let mut keys = vec![
-        storage_key.clone(),
-        queue
-            .owner_index_key(&owner, storage_key.as_bytes())
-            .unwrap(),
-    ];
-    keys.sort();
-
-    let same = current.rescheduled(now + 60_000);
-    let mut changed = same.clone();
-    changed.payload = payload("changed");
-    let mut refusals = vec![
-        (false, changed.clone(), "must preserve the event payload"),
-        (true, same.clone(), "must change the event payload"),
-    ];
-    for (advance, base) in [(false, &same), (true, &changed)] {
-        let mut other_id = base.clone();
-        other_id.id = "different-id".to_string();
-        let mut other_key = base.clone();
-        other_key.key = "entry:different".to_string();
-        let mut other_owner = base.clone();
-        other_owner.owner = Some(QueueOwner::new("store", "different-owner").unwrap());
-        refusals.push((advance, other_id, "logical event id"));
-        refusals.push((advance, other_key, "partition key"));
-        refusals.push((advance, other_owner, "event owner"));
-    }
-
-    for (advance, next, reason) in refusals {
-        let refused = if advance {
-            queue.advance(&storage_key, next).await
-        } else {
-            queue.reschedule(&storage_key, next).await
-        };
-        match refused {
-            Err(TitoError::InvalidInput(message)) => {
-                assert!(message.contains(reason), "{message}")
-            }
-            other => panic!("a change of the {reason} was not refused: {other:?}"),
-        }
-        assert_eq!(
-            queue
-                .scan_by_status::<Payload>(None, 10)
-                .await
-                .unwrap()
-                .events,
-            vec![(storage_key.clone(), current.clone())]
-        );
-        assert_eq!(keys_with_prefix(&engine, &queue_prefix(&queue)).await, keys);
-    }
-}
-
-#[tokio::test]
-async fn queue_signed_reschedule_and_advance_replace_the_row_and_its_owner_index_in_one_step() {
+async fn queue_ack_in_tx_and_publish_in_tx_replace_signed_rows_and_owner_indexes_atomically() {
     let engine = native_engine().await;
     let owner = QueueOwner::new("store", "signed-owner").unwrap();
-    for advance in [false, true] {
-        for (current_at, next_at) in [(i64::MIN, -1), (0, i64::MIN), (1, i64::MAX), (i64::MAX, 0)] {
-            let queue = named_queue(&engine, 1);
-            let original =
-                queue_event("signed-event", "entry:signed", current_at).with_owner(owner.clone());
-            queue.publish(original.clone()).await.unwrap();
-            let (storage_key, _) = only_pending(&queue).await;
-            let mut next = original.rescheduled(next_at);
-            if advance {
-                next.payload = payload("advanced");
-                queue.advance(&storage_key, next.clone()).await.unwrap();
-            } else {
-                queue.reschedule(&storage_key, next.clone()).await.unwrap();
-            }
+    for (current_at, next_at) in [(i64::MIN, -1), (0, i64::MIN), (1, i64::MAX), (i64::MAX, 0)] {
+        let queue = named_queue(&engine, 1);
+        let original =
+            queue_event("signed-event", "entry:signed", current_at).with_owner(owner.clone());
+        queue.publish(original.clone()).await.unwrap();
+        let (storage_key, mut delivered) = only_pending(&queue).await;
+        delivered.pending_key = Some(storage_key.clone());
+        let mut next = delivered.clone();
+        next.timestamp = next_at;
+        next.pending_key = None;
+        next.payload = payload("continued");
 
-            let pending = queue
-                .scan_by_status::<Payload>(None, 10)
-                .await
-                .unwrap()
-                .events;
-            assert_eq!(pending.len(), 1);
-            let (next_key, stored) = &pending[0];
-            assert_eq!(stored, &next);
-            assert_eq!(
-                next_key.split(':').nth(3).unwrap(),
-                encode_index_integer(next_at)
-            );
-            let mut keys = vec![
-                next_key.clone(),
-                queue.owner_index_key(&owner, next_key.as_bytes()).unwrap(),
-            ];
-            keys.sort();
-            assert_eq!(keys_with_prefix(&engine, &queue_prefix(&queue)).await, keys);
+        engine
+            .transaction(|tx| {
+                let queue = queue.clone();
+                let delivered = delivered.clone();
+                let next = next.clone();
+                async move {
+                    assert!(queue.ack_in_tx(&delivered, &tx).await?);
+                    queue.publish_in_tx(next, &tx).await
+                }
+            })
+            .await
+            .unwrap();
 
-            let due = queue.pull::<Payload>(0, None, 10).await.unwrap().events;
-            if next_at == i64::MAX {
-                assert!(due.is_empty());
-            } else {
-                assert_eq!(due, pending);
-            }
-            queue.ack(next_key).await.unwrap();
-            assert!(keys_with_prefix(&engine, &queue_prefix(&queue))
-                .await
-                .is_empty());
+        let pending = queue
+            .scan_by_status::<Payload>(None, 10)
+            .await
+            .unwrap()
+            .events;
+        assert_eq!(pending.len(), 1);
+        let (next_key, stored) = &pending[0];
+        assert_eq!(stored, &next);
+        assert_eq!(
+            next_key.split(':').nth(3).unwrap(),
+            encode_index_integer(next_at)
+        );
+        let mut keys = vec![
+            next_key.clone(),
+            queue.owner_index_key(&owner, next_key.as_bytes()).unwrap(),
+        ];
+        keys.sort();
+        assert_eq!(keys_with_prefix(&engine, &queue_prefix(&queue)).await, keys);
+
+        let due = queue.pull::<Payload>(0, None, 10).await.unwrap().events;
+        if next_at == i64::MAX {
+            assert!(due.is_empty());
+        } else {
+            assert_eq!(due, pending);
         }
+        queue.ack(next_key).await.unwrap();
+        assert!(keys_with_prefix(&engine, &queue_prefix(&queue))
+            .await
+            .is_empty());
     }
 }
 
@@ -593,9 +569,22 @@ async fn queue_negative_due_bucket_preserves_the_frozen_enqueue_horizon() {
     let first = queue.pull::<Payload>(0, None, 1).await.unwrap();
     assert_eq!(first.events.len(), 1);
     assert_eq!(first.events[0].1.id, "early");
-    let successor = first.events[0].1.rescheduled(-10);
-    queue
-        .reschedule(&first.events[0].0, successor.clone())
+    let mut delivered = first.events[0].1.clone();
+    delivered.pending_key = Some(first.events[0].0.clone());
+    let mut successor = delivered.clone();
+    successor.pending_key = None;
+    successor.timestamp = -10;
+
+    engine
+        .transaction(|tx| {
+            let queue = queue.clone();
+            let delivered = delivered.clone();
+            let successor = successor.clone();
+            async move {
+                assert!(queue.ack_in_tx(&delivered, &tx).await?);
+                queue.publish_in_tx(successor, &tx).await
+            }
+        })
         .await
         .unwrap();
 
@@ -744,7 +733,7 @@ async fn queue_worker_does_not_let_a_failing_first_page_starve_later_rows() {
     let handler = |event: QueueEvent<Payload>| -> PayloadRun {
         Box::pin(async move {
             if event.id == "zz-target" {
-                Ok(QueueHandlerOutcome::Acknowledge)
+                Ok(())
             } else {
                 Err(TitoError::Internal(
                     "the test handler fails every row before the target".to_string(),
@@ -791,7 +780,7 @@ async fn queue_worker_contains_a_synchronous_handler_panic_and_redelivers() {
             if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
                 panic!("the test handler panics before it returns its future");
             }
-            Box::pin(async { Ok(QueueHandlerOutcome::Acknowledge) })
+            Box::pin(async { Ok(()) })
         }
     };
     let (shutdown, shutdown_rx) = broadcast::channel(1);
@@ -830,7 +819,7 @@ async fn queue_worker_times_out_a_handler_and_redelivers_its_row() {
                 if attempt == 0 {
                     std::future::pending::<()>().await;
                 }
-                Ok(QueueHandlerOutcome::Acknowledge)
+                Ok(())
             })
         }
     };
@@ -845,7 +834,7 @@ async fn queue_worker_times_out_a_handler_and_redelivers_its_row() {
 }
 
 #[tokio::test]
-async fn published_and_rescheduled_rows_sit_in_the_partition_of_their_key_hash() {
+async fn published_and_republished_rows_sit_in_the_partition_of_their_key_hash() {
     let engine = native_engine().await;
     let queue = named_queue(&engine, 10);
     let partition_prefix = |partition: u32| {
@@ -888,13 +877,25 @@ async fn published_and_rescheduled_rows_sit_in_the_partition_of_their_key_hash()
         }));
     }
 
-    let (storage_key, moved) = pending
+    let (storage_key, mut moved) = pending
         .iter()
         .find(|(_, event)| event.key == "order:ž")
         .cloned()
         .unwrap();
+    moved.pending_key = Some(storage_key);
     queue
-        .reschedule(&storage_key, moved.rescheduled(1))
+        .engine
+        .transaction(|tx| {
+            let queue = queue.clone();
+            let moved = moved.clone();
+            async move {
+                assert!(queue.ack_in_tx(&moved, &tx).await?);
+                let mut next = moved.clone();
+                next.pending_key = None;
+                next.timestamp = 1;
+                queue.publish_in_tx(next, &tx).await
+            }
+        })
         .await
         .unwrap();
     let pending = queue

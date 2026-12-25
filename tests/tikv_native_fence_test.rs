@@ -457,7 +457,7 @@ async fn native_index_reads_scans_and_misses_add_no_guard() {
 }
 
 #[tokio::test]
-async fn native_two_transactions_reading_the_same_twenty_records_conflict_about_one_time_in_sixteen(
+async fn native_two_transactions_reading_the_same_twenty_records_conflict_about_one_time_in_sixty_four(
 ) {
     let (endpoint, run_id) = native_endpoint();
     tokio::time::timeout(Duration::from_secs(120), async move {
@@ -474,7 +474,7 @@ async fn native_two_transactions_reading_the_same_twenty_records_conflict_about_
         }
 
         let mut conflicts = 0;
-        for _ in 0..480 {
+        for _ in 0..960 {
             let first = engine.begin_transaction().await.unwrap();
             let second = engine.begin_transaction().await.unwrap();
             for tx in [&first, &second] {
@@ -493,8 +493,8 @@ async fn native_two_transactions_reading_the_same_twenty_records_conflict_about_
             }
         }
         assert!(
-            (4..=75).contains(&conflicts),
-            "{conflicts} of 480 pairs reading the same twenty records conflicted"
+            (3..=35).contains(&conflicts),
+            "{conflicts} of 960 pairs reading the same twenty records conflicted"
         );
 
         for id in &ids {

@@ -4,8 +4,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tito::{
     queue::{
-        run_cluster_worker, ClusterWorkerConfig, QueueConfig, QueueEvent, QueueHandlerOutcome,
-        QueueHandlerResult,
+        run_cluster_worker, ClusterWorkerConfig, QueueConfig, QueueEvent, QueueHandlerResult,
     },
     types::DBUuid,
     Queue, TiKV, TitoError,
@@ -63,8 +62,8 @@ async fn main() -> Result<(), TitoError> {
                 count, event.payload.action, event.payload.name, event.payload.email,
             );
             tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-            Ok(QueueHandlerOutcome::Acknowledge)
-        }) as BoxFuture<'static, QueueHandlerResult<UserEvent>>
+            Ok(())
+        }) as BoxFuture<'static, QueueHandlerResult>
     };
 
     let worker_handle = run_cluster_worker(
