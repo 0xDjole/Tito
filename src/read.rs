@@ -159,51 +159,6 @@ impl<T: Send + 'static> Read<T> {
         })
     }
 
-    /// Append scoped application metadata to a point read in the same snapshot
-    /// and round trip. Model guards still apply only to the model rows. Writers
-    /// changing the metadata must write its key to establish a conflict.
-    pub fn with_private(
-        self,
-        prefix: &[u8],
-        keys: Vec<crate::types::TitoKey>,
-    ) -> Read<(T, Vec<Option<crate::types::TitoValue>>)> {
-        let Request::Keys(mut all) = self.request else {
-            return Read::refused(TitoError::InvalidInput(
-                "Private keys require a point read".into(),
-            ));
-        };
-        let remaining = match crate::exact::ExactBatch::new(prefix, &keys) {
-            Ok(batch) => batch.remaining,
-            Err(error) => return Read::refused(error),
-        };
-        let count = keys.len();
-        let start = all.len();
-        all.extend(keys);
-        let answer = self.answer;
-        Read {
-            request: Request::Keys(all),
-            guard: self.guard,
-            index: self.index,
-            answer: Arc::new(move |rows, primaries| {
-                let mut values = key_rows(rows)?;
-                if values.len() != start + count {
-                    return Err(TitoError::Internal("Incomplete private key batch".into()));
-                }
-                let extra = values.split_off(start);
-                let mut budget = remaining;
-                for value in extra.iter().flatten() {
-                    crate::exact::charge(&mut budget, value.len())?;
-                }
-                let body = answer(Rows::Keys(values), primaries)?;
-                Ok(Found {
-                    value: (body.value, extra),
-                    records: body.records,
-                    guarded: body.guarded,
-                })
-            }),
-        }
-    }
-
     pub fn map<U: Send + 'static>(
         self,
         convert: impl Fn(T) -> Result<U, TitoError> + Send + Sync + 'static,
@@ -752,41 +707,5 @@ where
             .await
             .map_err(Into::<A::Error>::into)?;
         Ok((a, b, c, d, e, f, g, h))
-    }
-}
-
-#[cfg(test)]
-mod private_read_tests {
-    use super::*;
-    use crate::queue::test_engine::native_engine;
-    use crate::types::{TitoEngine, TitoTransaction};
-
-    #[tokio::test]
-    async fn private_reads_share_the_snapshot_and_preserve_misses_and_duplicates() {
-        let db = native_engine().await;
-        let tx = db.begin_transaction().await.unwrap();
-        let prefix = b"private:copy:";
-        let a = b"private:copy:a".to_vec();
-        let b = b"private:copy:b".to_vec();
-        let key = b"private:copy:body".to_vec();
-        tx.put(&key, b"article").await.unwrap();
-        tx.put(&b, b"status").await.unwrap();
-        let read = Read::new(Request::Keys(vec![key]), Guard::None, |rows| {
-            Ok(Found::records(single_row(rows)?, Vec::new()))
-        });
-        let (body, extra) = tx
-            .batch_get(read.clone().with_private(prefix, vec![b.clone(), a, b]))
-            .await
-            .unwrap();
-        assert_eq!(body, Some(b"article".to_vec()));
-        assert_eq!(
-            extra,
-            vec![Some(b"status".to_vec()), None, Some(b"status".to_vec())]
-        );
-        assert!(tx
-            .batch_get(read.with_private(prefix, vec![b"private:other:x".to_vec()]))
-            .await
-            .is_err());
-        tx.rollback().await.unwrap();
     }
 }

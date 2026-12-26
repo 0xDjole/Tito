@@ -5,7 +5,7 @@ use futures::future::BoxFuture;
 use futures::FutureExt;
 use tokio::time::timeout;
 
-use super::{QueueEvent, QueueHandlerResult};
+use super::{QueueAck, QueueEvent, QueueHandlerResult};
 
 pub(crate) const DEFAULT_HANDLER_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
@@ -43,13 +43,13 @@ where
     }
 }
 
-pub(crate) fn handler_succeeded<T>(
+pub(crate) fn handler_outcome<T>(
     execution: HandlerExecution,
     event: &QueueEvent<T>,
     handler_timeout: Duration,
-) -> bool {
+) -> Option<QueueAck> {
     match execution {
-        HandlerExecution::Finished(Ok(())) => true,
+        HandlerExecution::Finished(Ok(ack)) => Some(ack),
         HandlerExecution::Finished(Err(error)) => {
             log::error!(
                 "Queue handler failed for event {} ({}); leaving it pending for redelivery: {}",
@@ -57,7 +57,7 @@ pub(crate) fn handler_succeeded<T>(
                 event.key,
                 error
             );
-            false
+            None
         }
         HandlerExecution::Panicked => {
             log::error!(
@@ -65,7 +65,7 @@ pub(crate) fn handler_succeeded<T>(
                 event.id,
                 event.key
             );
-            false
+            None
         }
         HandlerExecution::TimedOut => {
             log::error!(
@@ -74,7 +74,7 @@ pub(crate) fn handler_succeeded<T>(
                 event.id,
                 event.key
             );
-            false
+            None
         }
     }
 }

@@ -5,7 +5,8 @@ use native::{create, native_endpoint, native_engine, read, remove};
 use serde::{Deserialize, Serialize};
 use tito::backend::tikv::TiKVBackend;
 use tito::{
-    Guard, TitoEngine, TitoIndex, TitoIndexField, TitoIndexValue, TitoModel, TitoModelTrait,
+    Guard, TitoEngine, TitoError, TitoIndex, TitoIndexField, TitoIndexValue, TitoModel,
+    TitoModelTrait,
 };
 use uuid::Uuid;
 use wire::{measured, middle, Traffic};
@@ -65,11 +66,19 @@ async fn sample(
     for _ in 0..ROUNDS {
         let (found, traffic, _) = measured(
             engine,
-            domains.read_unique_id(
-                ID_BY_DOMAIN,
-                vec![TitoIndexField::Text(record.domain.clone())],
-                Guard::None,
-            ),
+            domains
+                .read_unique_id_maybe(
+                    ID_BY_DOMAIN,
+                    vec![TitoIndexField::Text(record.domain.clone())],
+                    Guard::None,
+                )
+                .map(|found| {
+                    found.ok_or_else(|| {
+                        TitoError::NotFound(format!(
+                            "No record found for unique index '{ID_BY_DOMAIN}'"
+                        ))
+                    })
+                }),
         )
         .await;
         assert_eq!(found, record.id, "The id lookup names the record");

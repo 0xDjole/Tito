@@ -148,17 +148,6 @@ async fn named_queue_rejects_cross_queue_and_partition_cursors() {
         .scan_by_status::<Value>(scan.next_cursor.clone(), 10)
         .await
         .is_err());
-    assert!(engine
-        .transaction(|tx| {
-            let cursor = scan.next_cursor.clone();
-            let b = b.clone();
-            async move {
-                b.delete_matching_in_tx::<Value, _>(cursor, 10, &tx, |_| Ok(true))
-                    .await
-            }
-        })
-        .await
-        .is_err());
     let owned = a.scan_by_owner::<Value>(&owner, None, 1).await.unwrap();
     assert!(b
         .scan_by_owner::<Value>(&owner, owned.next_cursor, 10)

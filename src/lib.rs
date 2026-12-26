@@ -10,9 +10,6 @@ pub use base::{TitoModel, MAX_SAVE_BYTES};
 
 mod read;
 
-mod exact;
-pub use exact::{MAX_EXACT_BATCH_BYTES, MAX_EXACT_BATCH_KEYS};
-
 pub use read::{Batch, BatchAnswers, BatchRequests, Read};
 
 mod utils;
@@ -22,7 +19,7 @@ pub mod queue;
 pub mod query;
 
 mod key_encoder;
-pub use key_encoder::{decode_index_integer, encode_index_integer, encode_index_string};
+pub use key_encoder::encode_index_string;
 
 mod fence;
 
@@ -42,9 +39,8 @@ pub use types::{
 pub use queue::{
     queue_partition_for_key, run_cluster_worker, run_resumable_cluster_worker,
     ClusterPartitionAssignment, ClusterPartitions, ClusterWorkerConfig, ClusterWorkerNode,
-    PartitionQueueMetrics, Queue, QueueConfig, QueueDeletePage, QueueEvent, QueueHandlerResult,
-    QueueNotification, QueueNotifier, QueueOwner, QueueScanPage, MAX_QUEUE_EVENT_BYTES,
-    MAX_QUEUE_OWNER_COMPONENT_BYTES,
+    PartitionQueueMetrics, Queue, QueueAck, QueueConfig, QueueEvent, QueueHandlerResult,
+    QueueOwner, QueueScanPage, MAX_QUEUE_EVENT_BYTES, MAX_QUEUE_OWNER_COMPONENT_BYTES,
 };
 
-pub use utils::{key_after, prefix_end};
+pub use utils::prefix_end;

@@ -6,7 +6,6 @@ use std::future::Future;
 use std::ops::Range;
 use std::time::Duration;
 use tikv_client::{Timestamp, TimestampExt};
-use uuid::Uuid;
 
 pub trait TitoModelConstraints:
     Clone + Serialize + DeserializeOwned + Unpin + std::marker::Send + Sync + 'static + TitoModelTrait
@@ -95,15 +94,6 @@ pub trait TitoTransaction: Send + Sync {
 
     async fn get<K: AsRef<[u8]> + Send>(&self, key: K) -> Result<Option<TitoValue>, TitoError>;
 
-    /// Read full keys under one application-private prefix in this transaction.
-    /// Returns one answer per key in request order, including duplicates and misses.
-    /// This is a snapshot read. Competing changes must write the same conflict key.
-    async fn get_exact_batch(
-        &self,
-        prefix: &[u8],
-        keys: &[TitoKey],
-    ) -> Result<Vec<Option<TitoValue>>, TitoError>;
-
     async fn get_keys<K: AsRef<[u8]> + Send>(
         &self,
         keys: Vec<K>,
@@ -136,8 +126,6 @@ pub trait TitoTransaction: Send + Sync {
 
     async fn commit(self) -> Result<(), TitoError>;
     async fn rollback(self) -> Result<(), TitoError>;
-
-    fn note_queue_wake(&self, _queue: &str, _partition: u32) {}
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -195,7 +183,5 @@ impl<T> TitoPaginated<T> {
         Self { items, cursor }
     }
 }
-
-pub type DBUuid = Uuid;
 
 pub const PARTITION_DIGITS: usize = 4;

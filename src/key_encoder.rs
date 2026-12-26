@@ -1,9 +1,9 @@
-pub fn encode_index_integer(value: i64) -> String {
+pub(crate) fn encode_index_integer(value: i64) -> String {
     let ordered = (value as u64) ^ (1_u64 << 63);
     format!("{ordered:020}")
 }
 
-pub fn decode_index_integer(encoded: &str) -> Option<i64> {
+pub(crate) fn decode_index_integer(encoded: &str) -> Option<i64> {
     if encoded.len() != 20 || !encoded.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }

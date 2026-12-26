@@ -3,12 +3,13 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::backend::tikv::TiKVBackend;
+use crate::key_encoder::encode_index_integer;
 use crate::query::IndexQueryBuilder;
 use crate::queue::test_engine::{get_raw, keys_with_prefix, native_engine, put_raw};
 use crate::types::{TitoEngine, TitoModelConstraints, TitoTransaction};
 use crate::{
-    encode_index_integer, encode_index_string, Batch, Guard, TitoError, TitoIndex, TitoIndexBound,
-    TitoIndexField, TitoIndexValue, TitoModel, TitoModelTrait,
+    encode_index_string, Batch, Guard, TitoError, TitoIndex, TitoIndexBound, TitoIndexField,
+    TitoIndexValue, TitoModel, TitoModelTrait,
 };
 
 const ITEMS: &str = "lib-index-items";
@@ -1738,54 +1739,6 @@ async fn rebuild_index_refuses_a_unique_value_two_records_claim() {
         })
     );
     delete_raw(&engine, vec![holder_key, claimant_key]).await;
-}
-
-#[tokio::test]
-async fn covered_tuple_seeks_skip_repeats_and_report_the_matched_multivalue_entry() {
-    use crate::TitoIndexFieldType::{Number, Text};
-
-    let engine = native_engine().await;
-    let items = engine.clone().model::<Item>();
-    let scope = fresh_scope();
-    let first = "a:b\\c";
-    let rows = [
-        Item {
-            tags: vec![first.into(), "z".into()],
-            ..item(&scope, i64::MIN, "a")
-        },
-        Item {
-            tags: vec![first.into()],
-            ..item(&scope, i64::MIN, "b")
-        },
-        item(&scope, i64::MAX, "c"),
-        item(&fresh_scope(), 0, "d"),
-    ];
-    create(&items, &rows).await.unwrap();
-    let tx = engine.begin_transaction().await.unwrap();
-    let mut tags = items.query_by_index(ITEM_BY_TAG);
-    tags.value(text(&scope));
-    for tag in [first, "z"] {
-        let tuple = tags.first_tuple(&[Text], &tx).await.unwrap().unwrap();
-        assert_eq!(tuple, vec![text(tag)]);
-        tags.lower(TitoIndexBound::Excluded(tuple));
-    }
-    assert_eq!(tags.first_tuple(&[Text], &tx).await.unwrap(), None);
-    let mut ranks = rank_query(&items, &scope);
-    for rank in [i64::MIN, i64::MAX] {
-        let tuple = ranks.first_tuple(&[Number], &tx).await.unwrap().unwrap();
-        assert_eq!(tuple, vec![number(rank)]);
-        ranks.lower(TitoIndexBound::Excluded(tuple));
-    }
-    assert_eq!(ranks.first_tuple(&[Number], &tx).await.unwrap(), None);
-    assert!(rank_query(&items, &scope)
-        .first_tuple(&[], &tx)
-        .await
-        .is_err());
-    assert!(rank_query(&items, &scope)
-        .first_tuple(&[Number, Text], &tx)
-        .await
-        .is_err());
-    tx.rollback().await.unwrap();
 }
 
 #[tokio::test]

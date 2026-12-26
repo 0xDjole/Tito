@@ -115,13 +115,13 @@ async fn native_mixed_reads_share_a_request_and_preserve_guards_and_pending_writ
         }
         assert_eq!(
             middle(&mixed).requests,
-            1,
-            "A key, a miss and an index page use one TiKV request"
+            2,
+            "A key, a miss and an index page run concurrently as one batch_get and one scan"
         );
         assert_eq!(
             middle(&scans).requests,
-            1,
-            "Two opposite index scans use one TiKV request"
+            2,
+            "Two opposite index scans run concurrently as two scan requests"
         );
 
         let pending = engine.begin_transaction().await.unwrap();
@@ -210,9 +210,10 @@ async fn native_mixed_reads_share_a_request_and_preserve_guards_and_pending_writ
                     warm.push(traffic);
                 }
             }
+            let expected_requests = if count < 16 { 2 } else { 3 };
             assert_eq!(
                 middle(&warm).requests,
-                1,
+                expected_requests,
                 "Reading {count} rows of {bytes} bytes each"
             );
             let cleanup = engine.begin_transaction().await.unwrap();

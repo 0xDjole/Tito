@@ -14,8 +14,8 @@ pub use cluster::{
 };
 pub use partition::queue_partition_for_key;
 pub use types::{
-    QueueConfig, QueueDeletePage, QueueEvent, QueueHandlerResult, QueueNotification, QueueNotifier,
-    QueueOwner, QueuePullCursor, QueuePullPage, QueueScanPage, MAX_QUEUE_OWNER_COMPONENT_BYTES,
+    QueueAck, QueueConfig, QueueEvent, QueueHandlerResult, QueueOwner, QueuePullCursor,
+    QueuePullPage, QueueScanPage, MAX_QUEUE_OWNER_COMPONENT_BYTES,
 };
 
 use std::collections::HashMap;
@@ -27,9 +27,10 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::key_encoder::{decode_index_integer, encode_index_integer};
 use crate::types::{Sealed, TitoEngine, TitoKvPair, TitoTransaction, PARTITION_DIGITS};
 use crate::utils::sanitize_json_error;
-use crate::{decode_index_integer, encode_index_integer, TitoError};
+use crate::TitoError;
 
 pub const MAX_QUEUE_EVENT_BYTES: usize = 1024 * 1024;
 pub(crate) const QUEUE_SCAN_RPC_LIMIT: u32 = 16;
@@ -59,7 +60,7 @@ impl<E: TitoEngine> Queue<E> {
         queue_partition_for_key(key, self.config.partition_count)
     }
 
-    fn pending_key(
+    pub(crate) fn pending_key(
         &self,
         partition: u32,
         timestamp: i64,
@@ -115,6 +116,18 @@ impl<E: TitoEngine> Queue<E> {
         }
 
         Some((timestamp, enqueue_version.parse().ok()?))
+    }
+
+    fn pending_key_timestamp(&self, storage_key: &[u8], partition: u32) -> Option<i64> {
+        let prefix = format!(
+            "{}:pending:{partition:0width$}:",
+            self.config.name(),
+            width = PARTITION_DIGITS
+        );
+        let suffix = storage_key.strip_prefix(prefix.as_bytes())?;
+        let ts_bytes = suffix.get(..KEY_NUMBER_DIGITS)?;
+        let ts_str = std::str::from_utf8(ts_bytes).ok()?;
+        decode_index_integer(ts_str)
     }
 
     fn pending_timestamp_bucket_end(&self, partition: u32, timestamp: &str) -> Vec<u8> {
@@ -305,7 +318,6 @@ impl<E: TitoEngine> Queue<E> {
             .map_err(|e| TitoError::CreateFailed(e.to_string()))?;
         self.put_owner_index(tx, event.owner.as_ref(), pending_key.as_bytes())
             .await?;
-        tx.note_queue_wake(self.config.name(), partition);
 
         Ok(())
     }
@@ -394,13 +406,14 @@ impl<E: TitoEngine> Queue<E> {
                         next_cursor: None,
                         next_due_at,
                         oldest_due_at: None,
+                        corrupt_rows: 0,
                     });
                 }
 
                 let entries = Self::scan_queue_entries(
                     &tx,
                     start.clone(),
-                    cycle_end.clone(),
+                    partition_end.clone(),
                     limit,
                 )
                     .await
@@ -409,14 +422,27 @@ impl<E: TitoEngine> Queue<E> {
 
                 let mut events = Vec::new();
                 let mut next_start = start.clone();
+                let mut next_due_at = None;
+                let mut oldest_due_at: Option<i64> = None;
+                let mut corrupt_rows: u64 = 0;
+                let mut stopped_at_future = false;
                 for (storage_key, value) in entries {
                     if storage_key < next_start {
                         continue;
                     }
 
-                    if let Some((timestamp, enqueue_version)) =
-                        self.pending_key_generation(&storage_key, partition)
-                    {
+                    let key_gen = self.pending_key_generation(&storage_key, partition);
+                    let key_due_at = key_gen
+                        .and_then(|(ts, _)| decode_index_integer(ts))
+                        .or_else(|| self.pending_key_timestamp(&storage_key, partition));
+
+                    if storage_key >= cycle_end || key_due_at.is_some_and(|ts| ts > now) {
+                        next_due_at = key_due_at;
+                        stopped_at_future = true;
+                        break;
+                    }
+
+                    if let Some((timestamp, enqueue_version)) = key_gen {
                         if enqueue_version >= enqueue_horizon {
                             next_start = self.pending_timestamp_bucket_end(partition, timestamp);
                             continue;
@@ -434,6 +460,11 @@ impl<E: TitoEngine> Queue<E> {
                                 String::from_utf8_lossy(&storage_key),
                                 error
                             );
+                            corrupt_rows += 1;
+                            if let Some(due_at) = key_due_at.filter(|ts| *ts <= now) {
+                                oldest_due_at =
+                                    Some(oldest_due_at.map_or(due_at, |old| old.min(due_at)));
+                            }
                             continue;
                         }
                     };
@@ -446,35 +477,37 @@ impl<E: TitoEngine> Queue<E> {
                                     "Could not decode pending queue storage key; leaving row untouched: {}",
                                     error
                                 );
+                                corrupt_rows += 1;
+                                if let Some(due_at) = key_due_at.filter(|ts| *ts <= now) {
+                                    oldest_due_at =
+                                        Some(oldest_due_at.map_or(due_at, |old| old.min(due_at)));
+                                }
                                 continue;
                             }
                         };
+                        oldest_due_at = Some(
+                            oldest_due_at.map_or(event.timestamp, |old| old.min(event.timestamp)),
+                        );
                         events.push((key, event));
                     }
                 }
 
-                let next_cursor =
-                    (scanned_full_page && next_start > start && next_start < cycle_end).then_some(
-                        QueuePullCursor {
-                            next_start,
-                            cycle_end: cycle_end.clone(),
-                            enqueue_horizon,
-                        },
-                    );
-                let next_due_at = if next_cursor.is_none() {
-                    self.peek_next_due_at(&tx, partition, start.max(cycle_end), &partition_end)
-                        .await?
-                } else {
-                    None
-                };
-
-                let oldest_due_at = events.first().map(|(_, event)| event.timestamp);
+                let next_cursor = (!stopped_at_future
+                    && scanned_full_page
+                    && next_start > start
+                    && next_start < cycle_end)
+                    .then_some(QueuePullCursor {
+                        next_start,
+                        cycle_end: cycle_end.clone(),
+                        enqueue_horizon,
+                    });
 
                 Ok::<_, TitoError>(QueuePullPage {
                     events,
                     next_cursor,
                     next_due_at,
                     oldest_due_at,
+                    corrupt_rows,
                 })
                 }
             })
@@ -766,50 +799,6 @@ impl<E: TitoEngine> Queue<E> {
                 }
             })
             .await
-    }
-
-    pub async fn delete_matching_in_tx<T, F>(
-        &self,
-        cursor: Option<Vec<u8>>,
-        limit: u32,
-        tx: &E::Transaction,
-        matches: F,
-    ) -> Result<QueueDeletePage, TitoError>
-    where
-        T: DeserializeOwned + Clone + Send + Sync + 'static,
-        F: Fn(&QueueEvent<T>) -> Result<bool, TitoError> + Send + Sync,
-    {
-        let prefix = self.pending_prefix();
-        Self::validate_scan_cursor(&prefix, cursor.as_deref())?;
-        let limit = limit.max(1);
-        let start = cursor.unwrap_or_else(|| prefix.as_bytes().to_vec());
-        let entries = Self::scan_queue_entries(tx, start, Self::prefix_end(&prefix), limit)
-            .await
-            .map_err(|error| TitoError::QueryFailed(format!("Scan queue for deletion: {error}")))?;
-        let next_cursor = if entries.len() == limit as usize {
-            entries.last().map(|(key, _)| {
-                let mut cursor = key.clone();
-                cursor.push(0);
-                cursor
-            })
-        } else {
-            None
-        };
-        let mut deleted_event_ids = Vec::new();
-        for (storage_key, value) in entries {
-            let event = Self::read_event_from_value::<T>(&value)?;
-            if matches(&event)? {
-                self.delete_pending_entry(tx, &storage_key, event.owner.as_ref())
-                    .await?;
-                deleted_event_ids.push(event.id);
-            }
-        }
-        deleted_event_ids.sort();
-        deleted_event_ids.dedup();
-        Ok(QueueDeletePage {
-            deleted_event_ids,
-            next_cursor,
-        })
     }
 
     fn validate_scan_cursor(prefix: &str, cursor: Option<&[u8]>) -> Result<(), TitoError> {
@@ -1119,68 +1108,56 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_matching_in_tx_is_bounded_selective_and_owner_aware() {
+    async fn pull_returns_next_due_at_and_exposes_corrupt_row_oldest_due_at() {
         let queue = test_queue().await;
-        let engine = queue.engine.clone();
         let now = Utc::now().timestamp_millis();
-        let target = QueueOwner::new("store", "target").unwrap();
-        let foreign = QueueOwner::new("store", "foreign").unwrap();
-        for index in 0..5 {
-            let owner = if index < 3 {
-                target.clone()
-            } else {
-                foreign.clone()
-            };
-            queue
-                .publish(
-                    QueueEvent::new(
-                        format!("entry:owned-{index}"),
-                        payload(&format!("owned-{index}")),
-                        now,
-                    )
-                    .with_owner(owner),
-                )
-                .await
-                .unwrap();
-        }
+        let poison_due = now - 30_000;
+        let valid_due = now - 5_000;
+        let future_due = now + 60_000;
 
-        let mut cursor = None;
-        let mut deleted = Vec::new();
-        loop {
-            let queue_for_tx = queue.clone();
-            let target_for_tx = target.clone();
-            let page = engine
-                .transaction(move |tx| {
-                    let cursor = cursor.clone();
-                    let target = target_for_tx.clone();
-                    let queue = queue_for_tx.clone();
-                    async move {
-                        queue
-                            .delete_matching_in_tx::<Payload, _>(cursor, 2, &tx, |event| {
-                                Ok(event.owner.as_ref() == Some(&target))
-                            })
-                            .await
-                    }
-                })
-                .await
-                .unwrap();
-            deleted.extend(page.deleted_event_ids);
-            let Some(next) = page.next_cursor else { break };
-            cursor = Some(next);
-        }
+        let poison_key = queue.pending_key(0, poison_due, 0, "poison");
+        put_raw(&queue.engine, &poison_key, b"not-json".to_vec()).await;
 
-        assert_eq!(deleted.len(), 3);
-        let remaining = queue.scan_by_status::<Payload>(None, 10).await.unwrap();
-        assert_eq!(remaining.events.len(), 2);
-        assert!(remaining
-            .events
-            .iter()
-            .all(|(_, event)| event.owner.as_ref() == Some(&foreign)));
-        assert!(
-            keys_with_prefix(&engine, &queue.owner_prefix(&target).unwrap())
-                .await
-                .is_empty()
-        );
+        let mut non_utf8_key = queue
+            .pending_key(0, poison_due + 1_000, 0, "raw")
+            .into_bytes();
+        non_utf8_key.push(0xff);
+        let valid_payload = serde_json::to_vec(&QueueEvent::new(
+            "entry:raw",
+            payload("raw"),
+            poison_due + 1_000,
+        ))
+        .unwrap();
+        queue
+            .engine
+            .transaction(|tx| {
+                let non_utf8_key = non_utf8_key.clone();
+                let valid_payload = valid_payload.clone();
+                async move { tx.put(&non_utf8_key, valid_payload).await }
+            })
+            .await
+            .unwrap();
+
+        queue
+            .publish(QueueEvent::new("entry:due", payload("due"), valid_due))
+            .await
+            .unwrap();
+        queue
+            .publish(QueueEvent::new(
+                "entry:future",
+                payload("future"),
+                future_due,
+            ))
+            .await
+            .unwrap();
+
+        let page = queue.pull::<Payload>(0, None, 50).await.unwrap();
+        assert_eq!(page.events.len(), 1);
+        assert_eq!(page.events[0].1.key, "entry:due");
+        assert_eq!(page.corrupt_rows, 2);
+        assert_eq!(page.oldest_due_at, Some(poison_due));
+        assert_eq!(page.next_due_at, Some(future_due));
+        assert!(page.next_cursor.is_none());
     }
 
     #[tokio::test]

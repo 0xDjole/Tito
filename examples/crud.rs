@@ -1,8 +1,9 @@
 use serde::{Deserialize, Serialize};
 use tito::{
-    types::{DBUuid, TitoEngine, TitoModelTrait},
-    Guard, TiKV, TitoError, TitoIndex, TitoIndexField, TitoIndexValue,
+    types::TitoModelTrait, Guard, TiKV, TitoEngine, TitoError, TitoIndex, TitoIndexField,
+    TitoIndexValue,
 };
+use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct User {
@@ -35,7 +36,7 @@ async fn main() -> Result<(), TitoError> {
     let tito_db = TiKV::connect(vec!["127.0.0.1:2379"]).await?;
     let users = tito_db.clone().model::<User>();
 
-    let user_id = DBUuid::new_v4().to_string();
+    let user_id = Uuid::new_v4().to_string();
     let user = User {
         id: user_id.clone(),
         name: "John Doe".to_string(),

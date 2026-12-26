@@ -11,15 +11,16 @@ use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 
 use crate::backend::tikv::TiKVBackend;
+use crate::key_encoder::encode_index_integer;
 use crate::queue::test_engine::{
     get_raw, keys_with_prefix, native_engine, put_raw, unique_queue_name,
 };
 use crate::queue::{
-    run_cluster_worker, ClusterWorkerConfig, Queue, QueueConfig, QueueEvent, QueueHandlerResult,
-    QueueNotification, QueueOwner,
+    run_cluster_worker, ClusterWorkerConfig, Queue, QueueAck, QueueConfig, QueueEvent,
+    QueueHandlerResult, QueueOwner,
 };
 use crate::types::{TitoEngine, TitoTransaction, PARTITION_DIGITS};
-use crate::{encode_index_integer, queue_partition_for_key, TitoError};
+use crate::{queue_partition_for_key, TitoError};
 
 type PayloadRun = BoxFuture<'static, QueueHandlerResult>;
 
@@ -87,9 +88,7 @@ fn worker_config(node_id: &str) -> ClusterWorkerConfig {
     ClusterWorkerConfig {
         node_id: node_id.to_string(),
         heartbeat_interval: Duration::from_millis(500),
-        notification: QueueNotification::Polling {
-            poll_interval: Duration::from_millis(50),
-        },
+        poll_interval: Duration::from_millis(50),
         handler_timeout: Duration::from_secs(60),
         lease_ttl: Duration::from_secs(10),
         stale_node_ttl: Duration::from_secs(60),
@@ -733,7 +732,7 @@ async fn queue_worker_does_not_let_a_failing_first_page_starve_later_rows() {
     let handler = |event: QueueEvent<Payload>| -> PayloadRun {
         Box::pin(async move {
             if event.id == "zz-target" {
-                Ok(())
+                Ok(QueueAck::Ack)
             } else {
                 Err(TitoError::Internal(
                     "the test handler fails every row before the target".to_string(),
@@ -780,7 +779,7 @@ async fn queue_worker_contains_a_synchronous_handler_panic_and_redelivers() {
             if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
                 panic!("the test handler panics before it returns its future");
             }
-            Box::pin(async { Ok(()) })
+            Box::pin(async { Ok(QueueAck::Ack) })
         }
     };
     let (shutdown, shutdown_rx) = broadcast::channel(1);
@@ -819,7 +818,7 @@ async fn queue_worker_times_out_a_handler_and_redelivers_its_row() {
                 if attempt == 0 {
                     std::future::pending::<()>().await;
                 }
-                Ok(())
+                Ok(QueueAck::Ack)
             })
         }
     };

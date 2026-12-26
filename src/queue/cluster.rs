@@ -6,21 +6,22 @@ use chrono::Utc;
 use futures::future::BoxFuture;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, watch};
 use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::{sleep, timeout};
 
-use super::worker::{execute_handler, handler_succeeded, DEFAULT_HANDLER_TIMEOUT};
-use super::{
-    duration_millis, Queue, QueueEvent, QueueHandlerResult, QueueNotification, QueuePullCursor,
-};
+use super::worker::{execute_handler, handler_outcome, DEFAULT_HANDLER_TIMEOUT};
+use super::{duration_millis, Queue, QueueAck, QueueEvent, QueueHandlerResult, QueuePullCursor};
 use crate::key_encoder::encode_index_string;
 use crate::types::{Sealed, TitoEngine, TitoTransaction, PARTITION_DIGITS};
 use crate::utils::sanitize_json_error;
 use crate::TitoError;
 
 #[derive(Clone, Debug, Default)]
-pub struct PartitionQueueMetrics(Arc<std::sync::Mutex<BTreeMap<u32, Option<i64>>>>);
+pub struct PartitionQueueMetrics {
+    oldest_due: Arc<std::sync::Mutex<BTreeMap<u32, Option<i64>>>>,
+    corrupt_rows: Arc<std::sync::Mutex<BTreeMap<u32, u64>>>,
+}
 
 impl PartitionQueueMetrics {
     pub fn new() -> Self {
@@ -28,21 +29,36 @@ impl PartitionQueueMetrics {
     }
 
     pub fn oldest_due_snapshot(&self) -> BTreeMap<u32, Option<i64>> {
-        self.0
+        self.oldest_due
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
     }
 
-    pub(crate) fn record(&self, partition: u32, oldest_due_ms: Option<i64>) {
-        self.0
+    pub fn corrupt_rows_snapshot(&self) -> BTreeMap<u32, u64> {
+        self.corrupt_rows
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn record(&self, partition: u32, oldest_due_ms: Option<i64>, corrupt_rows: u64) {
+        self.oldest_due
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(partition, oldest_due_ms);
+        self.corrupt_rows
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(partition, corrupt_rows);
     }
 
     pub(crate) fn clear(&self, partition: u32) {
-        self.0
+        self.oldest_due
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&partition);
+        self.corrupt_rows
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&partition);
@@ -53,7 +69,7 @@ impl PartitionQueueMetrics {
 pub struct ClusterWorkerConfig {
     pub node_id: String,
     pub heartbeat_interval: Duration,
-    pub notification: QueueNotification,
+    pub poll_interval: Duration,
     pub handler_timeout: Duration,
     pub lease_ttl: Duration,
     pub stale_node_ttl: Duration,
@@ -65,27 +81,12 @@ impl ClusterWorkerConfig {
         Self {
             node_id: node_id.into(),
             heartbeat_interval: Duration::from_secs(5),
-            notification: QueueNotification::default(),
+            poll_interval: Duration::from_millis(500),
             handler_timeout: DEFAULT_HANDLER_TIMEOUT,
             lease_ttl: Duration::from_secs(30),
             stale_node_ttl: Duration::from_secs(300),
             metrics: None,
         }
-    }
-
-    pub fn from_env() -> Self {
-        let boot_id = uuid::Uuid::new_v4().to_string();
-        let base = match (std::env::var("POD_NAME"), std::env::var("POD_UID")) {
-            (Ok(name), Ok(uid)) if !name.is_empty() && !uid.is_empty() => {
-                format!("{name}:{uid}")
-            }
-            _ => {
-                let host = std::env::var("HOSTNAME").unwrap_or_else(|_| "local".to_string());
-                format!("{}:{}", host, std::process::id())
-            }
-        };
-
-        Self::new(format!("{base}:{boot_id}"))
     }
 
     fn stop_after_duration(&self) -> Option<Duration> {
@@ -481,16 +482,9 @@ where
             return;
         };
         let mut shutdown = shutdown;
-        let mut cluster_rx = tokio::select! {
-            biased;
-            _ = shutdown.recv() => return,
-            rx = config.notification.listen_cluster(queue.config.name()) => rx,
-        };
         let heartbeat = Arc::new(std::sync::Mutex::new(None::<Instant>));
         let mut tasks = JoinSet::new();
         let mut workers = BTreeMap::<u32, PartitionWorker>::new();
-        let mut announced_boot = false;
-        let mut prev_held = BTreeSet::<u32>::new();
 
         loop {
             if shutdown_requested(&mut shutdown) {
@@ -514,10 +508,6 @@ where
             };
             match heartbeat_at {
                 Ok(_heartbeat_at) => {
-                    if !announced_boot {
-                        announced_boot = true;
-                        config.notification.notify_cluster(queue.config.name());
-                    }
                     let expired = heartbeat
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -538,11 +528,6 @@ where
                     };
                     match step {
                         Ok(partitions) => {
-                            let held_set = partitions.held.iter().copied().collect::<BTreeSet<_>>();
-                            if !prev_held.is_subset(&held_set) {
-                                config.notification.notify_cluster(queue.config.name());
-                            }
-                            prev_held = held_set;
                             let run = partitions
                                 .held
                                 .iter()
@@ -605,17 +590,7 @@ where
                         );
                     }
                 }
-                _ = next_wake(&mut cluster_rx) => {}
                 _ = sleep(config.heartbeat_interval) => {}
-            }
-            if cluster_rx.is_none()
-                && matches!(config.notification, QueueNotification::Notifier { .. })
-            {
-                cluster_rx = tokio::select! {
-                    biased;
-                    _ = shutdown.recv() => break,
-                    rx = config.notification.listen_cluster(queue.config.name()) => rx,
-                };
             }
         }
 
@@ -624,10 +599,7 @@ where
         }
         while tasks.join_next().await.is_some() {}
         match timeout(config.lease_ttl, queue.leave_cluster(&config)).await {
-            Ok(Ok(())) => {
-                config.notification.notify_cluster(queue.config.name());
-                tokio::task::yield_now().await;
-            }
+            Ok(Ok(())) => {}
             Ok(Err(error)) => {
                 log::error!(
                     "Leaving the queue cluster failed for {}: {error}",
@@ -644,18 +616,6 @@ where
 struct PartitionWorker {
     stop: watch::Sender<bool>,
     task: AbortHandle,
-}
-
-async fn next_wake(rx: &mut Option<mpsc::Receiver<()>>) {
-    match rx.as_mut() {
-        Some(receiver) => {
-            if receiver.recv().await.is_none() {
-                *rx = None;
-                std::future::pending::<()>().await;
-            }
-        }
-        None => std::future::pending::<()>().await,
-    }
 }
 
 struct PartitionMetricsGuard {
@@ -693,15 +653,11 @@ async fn run_partition_worker<E, T, H>(
         metrics: config.metrics.clone(),
         partition,
     };
-    let mut rx = tokio::select! {
-        biased;
-        _ = stop.changed() => return,
-        rx = config.notification.listen(queue.config.name(), partition) => rx,
-    };
-    let base_interval = config.notification.interval();
+    let base_interval = config.poll_interval;
     let mut cursor: Option<QueuePullCursor> = None;
     let mut finished_in_pass = false;
     let mut pass_had_failure = false;
+    let mut pass_corrupt_rows: u64 = 0;
 
     loop {
         if !partition_still_held(&stop, &heartbeat, stop_after) {
@@ -721,9 +677,12 @@ async fn run_partition_worker<E, T, H>(
                 let next_due_at = page.next_due_at;
                 if is_head {
                     pass_had_failure = false;
+                    pass_corrupt_rows = page.corrupt_rows;
                     if let Some(metrics) = &config.metrics {
-                        metrics.record(partition, page.oldest_due_at);
+                        metrics.record(partition, page.oldest_due_at, page.corrupt_rows);
                     }
+                } else if page.corrupt_rows > 0 {
+                    pass_corrupt_rows = pass_corrupt_rows.saturating_add(page.corrupt_rows);
                 }
                 for (storage_key, event) in page.events {
                     if !partition_still_held(&stop, &heartbeat, stop_after) {
@@ -751,8 +710,8 @@ async fn run_partition_worker<E, T, H>(
                     } else {
                         handler_run.await
                     };
-                    if handler_succeeded(execution, &event, config.handler_timeout) {
-                        match queue.ack(&storage_key).await {
+                    match handler_outcome(execution, &event, config.handler_timeout) {
+                        Some(QueueAck::Ack) => match queue.ack(&storage_key).await {
                             Ok(()) => finished_in_pass = true,
                             Err(error) => {
                                 pass_had_failure = true;
@@ -763,14 +722,18 @@ async fn run_partition_worker<E, T, H>(
                                     error
                                 );
                             }
+                        },
+                        Some(QueueAck::AlreadyAcked) => {
+                            finished_in_pass = true;
                         }
-                    } else {
-                        pass_had_failure = true;
+                        None => {
+                            pass_had_failure = true;
+                        }
                     }
                 }
-                if cursor.is_none() && !pass_had_failure {
+                if cursor.is_none() && !pass_had_failure && pass_corrupt_rows == 0 {
                     if let Some(metrics) = &config.metrics {
-                        metrics.record(partition, None);
+                        metrics.record(partition, None, 0);
                     }
                 }
                 if cursor.is_some() || std::mem::take(&mut finished_in_pass) {
@@ -795,15 +758,7 @@ async fn run_partition_worker<E, T, H>(
         tokio::select! {
             biased;
             _ = stop.changed() => return,
-            _ = next_wake(&mut rx) => {}
             _ = sleep(wait) => {}
-        }
-        if rx.is_none() && matches!(config.notification, QueueNotification::Notifier { .. }) {
-            rx = tokio::select! {
-                biased;
-                _ = stop.changed() => return,
-                rx = config.notification.listen(queue.config.name(), partition) => rx,
-            };
         }
     }
 }

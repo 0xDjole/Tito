@@ -1,8 +1,9 @@
 use serde::{Deserialize, Serialize};
 use tito::{
-    types::{DBUuid, TitoEngine, TitoModelTrait},
-    Guard, TiKV, TitoError, TitoIndex, TitoIndexField, TitoIndexValue,
+    types::TitoModelTrait, Guard, TiKV, TitoEngine, TitoError, TitoIndex, TitoIndexField,
+    TitoIndexValue,
 };
+use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Tag {
@@ -89,12 +90,12 @@ async fn main() -> Result<(), TitoError> {
     let tags = tito_db.clone().model::<Tag>();
 
     let tech = Tag {
-        id: DBUuid::new_v4().to_string(),
+        id: Uuid::new_v4().to_string(),
         name: "Technology".to_string(),
         description: "All about tech".to_string(),
     };
     let rust = Tag {
-        id: DBUuid::new_v4().to_string(),
+        id: Uuid::new_v4().to_string(),
         name: "Rust".to_string(),
         description: "Rust programming".to_string(),
     };
@@ -112,7 +113,7 @@ async fn main() -> Result<(), TitoError> {
     println!("Created tags: {}, {}", tech.name, rust.name);
 
     let post = Post {
-        id: DBUuid::new_v4().to_string(),
+        id: Uuid::new_v4().to_string(),
         title: "Using Rust with TiKV".to_string(),
         content: "Examples of using Rust with TiKV...".to_string(),
         author: "Alice".to_string(),

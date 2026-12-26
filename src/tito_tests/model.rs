@@ -11,9 +11,8 @@ use crate::fence::SHARED_FENCE_KEYS;
 use crate::queue::test_engine::{get_raw, keys_with_prefix, native_engine, put_raw};
 use crate::types::{TitoEngine, TitoModelConstraints, TitoTransaction};
 use crate::{
-    encode_index_string, key_after, prefix_end, Batch, BatchAnswers, BatchRequests, Guard, Read,
-    TitoError, TitoIndex, TitoIndexField, TitoIndexValue, TitoModel, TitoModelTrait,
-    MAX_SAVE_BYTES,
+    encode_index_string, prefix_end, Batch, BatchAnswers, BatchRequests, Guard, Read, TitoError,
+    TitoIndex, TitoIndexField, TitoIndexValue, TitoModel, TitoModelTrait, MAX_SAVE_BYTES,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -346,7 +345,7 @@ async fn a_record_is_created_read_updated_and_removed_with_its_entries() {
     let scope = &fresh_scope();
     let created = &shop(scope, "Corner");
     let key = &shops.key(&created.id);
-    assert_eq!(shops.get_table(), "table:lib-model-shops");
+    assert_eq!(Shop::key_prefix(), "table:lib-model-shops");
     assert_eq!(*key, format!("table:lib-model-shops:{}", created.id));
 
     create_one(shops, created).await.unwrap();
@@ -1774,10 +1773,10 @@ async fn a_save_over_the_size_bound_is_refused_before_it_writes() {
 }
 
 #[tokio::test]
-async fn prefix_end_closes_a_prefix_range_and_key_after_continues_after_an_exact_key() {
+async fn prefix_end_closes_a_prefix_range_and_key_after_bytes_continues_after_an_exact_key() {
     assert_eq!(prefix_end("abc".to_string()), "abd");
     assert_eq!(prefix_end("ab\u{10ffff}".to_string()), "ac");
-    assert_eq!(key_after("abc".to_string()), "abc\0");
+    assert_eq!(crate::utils::key_after_bytes(b"abc"), b"abc\0".to_vec());
 
     let engine = &native_engine().await;
     let prefix = &format!("lib-model-bounds:{}:", fresh_scope());
@@ -1791,7 +1790,10 @@ async fn prefix_end_closes_a_prefix_range_and_key_after_continues_after_an_exact
             let exact = format!("{prefix}a2");
             let all = tx.scan_keys(prefix.as_bytes()..end.as_bytes(), 100).await?;
             let after = tx
-                .scan_keys(key_after(exact.clone()).as_bytes()..end.as_bytes(), 100)
+                .scan_keys(
+                    crate::utils::key_after_bytes(exact.as_bytes())..end.as_bytes().to_vec(),
+                    100,
+                )
                 .await?;
             let past = tx
                 .scan_keys(prefix_end(exact).as_bytes()..end.as_bytes(), 100)
@@ -1883,7 +1885,6 @@ async fn both_model_constructions_name_the_same_keys_and_model_tx_runs_a_transac
     let built = &TitoModel::<_, Shop>::new(engine.clone());
     let called = &engine.clone().model::<Shop>();
     let stored = &shop(&fresh_scope(), "Built");
-    assert_eq!(built.get_table(), called.get_table());
     assert_eq!(built.key(&stored.id), called.key(&stored.id));
 
     built

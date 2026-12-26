@@ -335,11 +335,21 @@ async fn native_a_key_change_frees_the_old_value_of_an_id_only_unique_index() {
             let scope = scope.clone();
             async move {
                 let id = tx
-                    .batch_get(domains.read_unique_id(
-                        BY_DOMAIN,
-                        domain_values(&scope, "orto.example"),
-                        Guard::None,
-                    ))
+                    .batch_get(
+                        domains
+                            .read_unique_id_maybe(
+                                BY_DOMAIN,
+                                domain_values(&scope, "orto.example"),
+                                Guard::None,
+                            )
+                            .map(|found| {
+                                found.ok_or_else(|| {
+                                    TitoError::NotFound(format!(
+                                        "No record found for unique index '{BY_DOMAIN}'"
+                                    ))
+                                })
+                            }),
+                    )
                     .await?;
                 assert_eq!(id, first.id);
                 let new = Domained {
@@ -420,11 +430,21 @@ async fn native_a_key_change_frees_the_old_value_of_an_id_only_unique_index() {
 
     let guarded = engine.begin_transaction().await.expect("Begin");
     let found = guarded
-        .batch_get(domains.read_unique_id(
-            BY_DOMAIN,
-            domain_values(&scope, "dental.example"),
-            Guard::Share,
-        ))
+        .batch_get(
+            domains
+                .read_unique_id_maybe(
+                    BY_DOMAIN,
+                    domain_values(&scope, "dental.example"),
+                    Guard::Share,
+                )
+                .map(|found| {
+                    found.ok_or_else(|| {
+                        TitoError::NotFound(format!(
+                            "No record found for unique index '{BY_DOMAIN}'"
+                        ))
+                    })
+                }),
+        )
         .await
         .expect("Look up the id for share");
     assert_eq!(found, first.id);

@@ -40,10 +40,6 @@ impl<E: TitoEngine, T> TitoModel<E, T> {
 }
 
 impl<E: TitoEngine, T: TitoModelConstraints> TitoModel<E, T> {
-    pub fn get_table(&self) -> String {
-        T::key_prefix()
-    }
-
     pub fn key(&self, id: &str) -> String {
         record_key::<T>(id)
     }
@@ -291,20 +287,6 @@ impl<T: TitoModelConstraints> TitoModel<TiKVBackend, T> {
                 Ok(Found::records(Some(record), records))
             },
         )
-    }
-
-    pub fn read_unique_id(
-        &self,
-        index: &'static str,
-        values: Vec<TitoIndexField>,
-        guard: Guard,
-    ) -> Read<String> {
-        self.read_unique_id_maybe(index, values, guard)
-            .map(move |found| {
-                found.ok_or_else(|| {
-                    TitoError::NotFound(format!("No record found for unique index '{index}'"))
-                })
-            })
     }
 
     pub fn read_unique_id_maybe(

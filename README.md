@@ -7,8 +7,8 @@ A database layer on TiKV with indexing, transactions, and a built-in partitioned
 - **Models**: `create`, `update` and `remove` write a record with its index entries in the caller's transaction,
   and read nothing
 - **Reads are notes**: a `Read<T>` names what it reads and its guard; `tx.batch_get` sends a tuple of up to eight of
-  them, or a `Vec` of any number, and returns answers in request order. Independent keys and bounded index pages can
-  share a TiKV `BatchCommands` request on a clean snapshot
+  them, or a `Vec` of any number, and returns answers in request order. On a clean snapshot without prior writes,
+  `batch_get` and each scan branch run concurrently on their own lock-free snapshot
 - **One kind of index**: `indexes()` returns the record's `TitoIndex { name, fields, value, unique }` entries, which
   hold the whole record (`Full`), nothing (`KeysOnly`; a unique one holds the record id) or named fields (`Part`)
 - **Guards**: a read for share or for update in a writing transaction conflicts with any save of its record; a plain
@@ -24,7 +24,7 @@ record versions) can't be read. Writers with different declarations must not run
 ## TiKV client dependency
 
 Tito pins the upstream [`tikv-client` TLS update](https://github.com/tikv/client-rust/commit/dda06dbf58f34e9c7633b8a55dc7a1141683cafe)
-with default features disabled. The client and Tito use `tonic` 0.12 and `prost` 0.13. Use the pinned Git version
+with default features disabled. Use the pinned Git version
 of Tito until the corresponding client is available on crates.io. What Tito needs beyond the client lives in Tito's own transaction: it remembers the keys a batch
 read did not find, and a scan of a range the transaction wrote in reads the stored rows as of the transaction's start
 and lays the transaction's own writes over them (the client's own scan leaves out a key its transaction inserted).
@@ -44,12 +44,6 @@ again. Once the lock's lifetime has run out by PD's clock (its TTL counted from 
 client's own code applies), Tito rolls that transaction back with the client's lock cleanup on exactly that key, and
 the next attempt passes. Until then the transaction may still be writing its primary, so its locks stay. A lock lives
 at least 3 seconds, so Tito looks a lock up only once its transaction is that old.
-
-The client has no multi-scan `BatchCommands` request. For mixed exact-key and bounded scan batches Tito sends TiKV's
-`BatchCommands` call itself over gRPC (`tonic` and `prost`, the versions the client uses): it asks PD for the leader
-member, the region of a key and the address of a store, caches regions and store channels, and asks PD again when TiKV
-answers that a region moved, split or has another leader. PD and TiKV keep a region's bounds as encoded keys, so Tito
-encodes a key the way the client does before it looks up the key's region. Missing replies, locks and region errors fall back to the transaction client.
 
 PD can't give timestamps for a moment while it changes leader, and the client gives up after ten quick tries. Tito
 asks again for a transaction's start timestamp for up to 10 seconds, waiting longer between tries. A commit whose
@@ -151,9 +145,8 @@ fence::{name}:0 … fence::{name}:exclusive       the fence keys of a name
   character, with no case folding, trimming or word splitting, so `ABC`, `abc` and ` abc ` are three values. The id
   at the end of an entry's key and the table and id of a fence key are escaped the same way. Every segment of an
   index key, the last one too, is followed by `:`.
-- A `Number` is `encode_index_integer(i64)`: the sign bit flipped, written as exactly 20 decimal digits, so byte
-  order is signed integer order across negatives, zero and both extremes. Hand-built range endpoints use these two
-  exported encoders.
+- A `Number` is encoded with the sign bit flipped, written as exactly 20 decimal digits, so byte
+  order is signed integer order across negatives, zero and both extremes.
 - A `Full` entry holds the record's bytes, the same as its row; such a record must serialize to a JSON object. A
   `KeysOnly` entry holds nothing, except that a unique one holds the record id as a JSON string, since its key ends
   before the id. A `Part(&[…])` entry holds `[id, {…}]`: each named path copied with its parents
@@ -189,12 +182,11 @@ A read is a note, `Read<T>`, that the model makes and `tx.batch_get` fetches. Ma
 | `read_many(ids, guard)` | the records found, in the order asked; missing ids are left out |
 | `read_unique(index, values, guard)` | the record holding that unique value, read from its full copy or by its primary key; `NotFound` when none does |
 | `read_unique_maybe(index, values, guard)` | `Option<T>` |
-| `read_unique_id(index, values, guard)` | the id of the record holding that unique value, read from a unique `KeysOnly` entry, so only the id crosses from TiKV; `NotFound` when none does |
-| `read_unique_id_maybe(index, values, guard)` | `Option<String>` |
+| `read_unique_id_maybe(index, values, guard)` | `Option<String>`, read from a unique `KeysOnly` entry so only the id crosses from TiKV |
 | `query_by_index(…).read()`, `.read_part::<P>()`, `.read_ids()` | a page of an index ([Index queries](#index-queries)) |
 
 Whole-record reads resolve `KeysOnly` references in one additional deduplicated batch in the same transaction. They verify that each primary still owns its index key. A missing or inconsistent owner fails with `TitoError::IndexError`.
-A `read_unique_id` of a `Full` entry fails with `TitoError::IndexError` naming the key. A guard on `read_unique_id` guards the record it names; the id alone is no read of the record for an edit.
+A `read_unique_id_maybe` of a `Full` entry fails with `TitoError::IndexError` naming the key. A guard on `read_unique_id_maybe` guards the record it names; the id alone is no read of the record for an edit.
 
 `Read::map` converts an answer, for a repository that turns its stored type into its domain type; a conversion that
 fails is corrupt storage and returns `TitoError::DeserializationFailed`.
@@ -203,13 +195,9 @@ fails is corrupt storage and returns `TitoError::DeserializationFailed`.
 A `Vec<B>` answers `Vec<B::Output>` with `B::Error`, for a list whose length the request decides (one
 `read_unique_maybe` note per audience or per stock location); an empty `Vec` answers an empty `Vec` and adds nothing,
 so a batch of nothing else makes no trip. A `Vec` can sit inside a tuple and hold tuples.
-On a clean snapshot, independent exact keys and scans, or multiple scans, can travel together. Tito splits each
-range by region and sends a `BatchCommands` message per leader store. A warm single-store read can use one
-message when it fits within 1,024 keys, 256 regional commands, 201 rows per scan including lookahead, and
-4 MiB of request data. Routing a cold request can require additional calls. Tito matches replies by request ID,
-orders each range and applies its limit after joining the pieces. Missing replies, locks and region errors retry the
-read through the transaction client. A write buffer, cached records or an oversized read also use
-the regular transaction path. A key this transaction already read or wrote is answered from its memory, so keys that are all known send
+On a clean snapshot (`!wrote`), `tx.batch_get(batch)` executes `batch_get` and each `scan` branch concurrently on its
+own lock-free `Snapshot` (`self.client.snapshot(Timestamp::from_version(start_version), TransactionOptions::new_optimistic())`).
+A write buffer or cached records use the transaction's regular read path. A key this transaction already read or wrote is answered from its memory, so keys that are all known send
 nothing, and a key a batch read did not find stays known as missing. A read that depends on another
 goes in the next call. A tuple's error is its first element's, and every other element's error converts into it
 (`B::Error: Into<A::Error>`). The `Batch` trait (`requests`, `answer`) lets an application type be one element of a
@@ -218,22 +206,6 @@ batch: its `requests` add its own notes, and its `answer` reads them and may mak
 Tito checks what it decodes: a record's id equals the id asked, or the id in its key, and a copy agrees with its key,
 which means the record it holds makes that exact entry under its own declarations. A failure is
 `TitoError::DeserializationFailed` or `TitoError::IndexError` naming the key; nothing is skipped.
-
-### Exact reads of private keys
-
-Use `tito::types::TitoTransaction` for private storage maintained alongside a model. Call
-`tx.get_exact_batch(b"private:jobs:status:", &keys)` with complete keys inside that prefix.
-Each application prefix starts with `private:`, names a namespace and ends with `:`. The
-`private:pending:` and `private:owner:` namespaces belong to the queue named `private`.
-The caller owns the schema, access checks and lifecycle of its private rows.
-
-The result has one `Option<Vec<u8>>` per requested key in input order. An empty request
-does no work, a single key uses a point read, and repeated keys share a read. The limits
-are `MAX_EXACT_BATCH_KEYS` (1,024 keys) and `MAX_EXACT_BATCH_BYTES` (4 MiB of requested keys
-plus returned values). Each occurrence counts toward both limits. A miss returns `None`.
-An empty stored value returns `Some(Vec::new())`. Exceeding a limit fails the entire read.
-The transaction sees its own changes. An exact read adds no guard. Every competing change
-must write or delete the same status key for a stale decision to conflict at commit.
 
 ## Writes
 
@@ -281,7 +253,7 @@ db.transaction(|tx| {
   commit conflict. A record this transaction did not read or write is refused (`TitoError::UpdateFailed` or
   `TitoError::DeleteFailed`, "Record '{key}' was not read in this transaction"). A record counts as read when a note
   or an index page returned it whole (by id, by a unique value, a `Full` page); a `Part` or id page and
-  `read_unique_id` don't count. A create or an update in the same transaction is its latest state, and a remove forgets
+  `read_unique_id_maybe` don't count. A create or an update in the same transaction is its latest state, and a remove forgets
   it.
 - Each of the three deletes the record's 65 fence keys ([Guards](#guards)).
 - Tito keeps no reverse index, no record versions and no timestamps: a record is stored as it is handed over.
@@ -328,23 +300,7 @@ let page = users
   pages are notes: `read`, `read_part::<P>` and `read_ids`.
 - Order, limits, cursors and has-more come from the keys. Index pages add no guard.
 
-For a forward seek on a nonunique index, `first_tuple` reads one key and returns the matched
-fields after the equality prefix, without the trailing record id. Supply the declared types
-of all remaining fields, since the storage encoding has no type tags. To read the next distinct
-tuple, exclude the whole match. Each seek reads at most one key regardless of group size.
-
-```rust
-use tito::{TitoIndexBound, TitoIndexField, TitoIndexFieldType};
-
-let mut query = users.query_by_index("user-by-org-and-group");
-query.value(TitoIndexField::Text(org_id.clone()));
-if let Some(group) = query.first_tuple(&[TitoIndexFieldType::Text], &tx).await? {
-    query.lower(TitoIndexBound::Excluded(group));
-    let next = query.first_tuple(&[TitoIndexFieldType::Text], &tx).await?;
-}
-```
-
-For forward pages of a nonunique index, `query.limit(Some(n)).tuple_page(&types, &tx)`
+For a forward pages of a nonunique index, `query.limit(Some(n)).tuple_page(&types, &tx)`
 reads up to `n + 1` keys without their stored values. Choose a limit from 1 to 1024.
 Each item is a pair of the matched fields after the equality prefix and the trailing
 record ID. Use an empty type list when the prefix covers every declared field.
@@ -456,22 +412,21 @@ Reads fail on malformed JSON, non-UTF-8 keys and values that don't deserialize i
 never shortened by dropping a corrupt row. Forward cursors continue after the exact key; descending
 cursors use the exact key as the exclusive upper bound; both refuse a cursor outside the requested range.
 
-Prefix endpoints and exact-key continuation are separate operations:
+Prefix endpoints close prefix ranges:
 
 ```rust
 let end = tito::prefix_end("index:product-by-store:abc:".to_string());
-let after = tito::key_after("index:product-by-store:abc:42:".to_string());
 ```
 
 `prefix_end` closes a prefix range; it must not be used to continue after an exact key because
-advancing the final character can skip keys such as `a20` after `a2`. Use `key_after` for that.
+advancing the final character can skip keys such as `a20` after `a2` (Tito appends `\0` internally for exact-key continuation).
 
 The TiKV engine bounds every read by bytes as well as rows, for models, indexes and the queue
 alike. A scan is fetched as a sequence of datastore requests:
 
-- the first request asks for at most `SCAN_RPC_FIRST_ROWS` (16) rows;
-- each later request asks for as many rows as fit `SCAN_RPC_BYTES` (4 MiB) at the size of the
-  largest row of the previous request, between 1 and `SCAN_RPC_MAX_ROWS` (4,096);
+- the first request asks for at most 16 rows;
+- each later request asks for as many rows as fit 4 MiB at the size of the
+  largest row of the previous request, between 1 and 4,096;
 - a request that TiKV or the client refuses for its message size (gRPC `RESOURCE_EXHAUSTED` or
   `OUT_OF_RANGE`) is repeated with half the rows; a single row larger than the transport limit
   fails the read with the transport error.
@@ -520,12 +475,14 @@ negative timestamps are reachable due times, not invalid values. The queue stays
 counter, backoff, failed state or DLQ, and keeps no finished row: it holds only work still to run, so it needs no
 retention setting or cleanup.
 
-Handlers return `QueueHandlerResult`, an alias for `Result<(), TitoError>`.
+Handlers return `QueueHandlerResult`, an alias for `Result<QueueAck, TitoError>`.
 
-- `Ok(())` acknowledges the delivery by calling `queue.ack(&storage_key)` (a no-op if the handler already called
-  `ack_in_tx`).
+- `Ok(QueueAck::Ack)` acknowledges the delivery by calling `queue.ack(&storage_key)`.
+- `Ok(QueueAck::AlreadyAcked)` tells the worker the handler already acknowledged the row in its own transaction, so the outer `queue.ack` is skipped.
 - `Err(_)`, a handler panic, executor timeout, lost worker, or queue-commit failure leaves the exact current invocation
   pending for redelivery.
+
+`Queue::pull` executes a single TiKV scan over `start..partition_end`, stopping at the first key with timestamp `> now` to return `next_due_at`. When a due row fails to decode, `Queue::pull` extracts its due timestamp from the storage key and reports `oldest_due_at` and `corrupt_rows` on `QueuePullPage`.
 
 A handler whose work is one Tito transaction can complete its own invocation inside that
 transaction, so the work applies exactly once. Workers hand every delivered event the storage key
@@ -574,9 +531,10 @@ queue
 
 run_cluster_worker(
     queue,
-    ClusterWorkerConfig::from_env(),
+    ClusterWorkerConfig::new("worker-1"),
     |event: QueueEvent<UserCreated>| async move {
-        handle_user_created(event).await
+        handle_user_created(event).await?;
+        Ok(QueueAck::Ack)
     }.boxed(),
     shutdown_rx,
 ).await;
@@ -596,14 +554,12 @@ validity using a monotonic `Instant` captured before each heartbeat attempt: bef
 node's step hasn't told it to stop and that `last_heartbeat_started.elapsed() < lease_ttl - 2 * heartbeat_interval`.
 After the handler there is no check: its acknowledgement runs even when the partition moved while it ran, and when two
 nodes ran the same event, `ack_in_tx` conflicts on the second or `ack` finds the row gone and changes nothing.
-`ClusterWorkerConfig::from_env()` names the node from `POD_NAME` and `POD_UID`, or from the host name and process id,
-followed by a boot id. Set `ClusterWorkerConfig.metrics` (`PartitionQueueMetrics`) to observe each owned partition's
-oldest due timestamp without polling TiKV.
+Set `ClusterWorkerConfig.metrics` (`PartitionQueueMetrics`) to observe each owned partition's
+oldest due timestamp (`oldest_due_snapshot`) and corrupt row count (`corrupt_rows_snapshot`) without polling TiKV.
 
 An optional `QueueOwner` gives an application a bounded ownership index without changing due-time
 ordering. Tito writes that secondary key in the same transaction as publication and removes it with the queue row.
-`scan_by_owner` pages one owner's rows through that index. `delete_matching_in_tx` deletes, in the caller's
-transaction, the rows that its predicate selects, a bounded page at a time, together with their owner keys. Owner
+`scan_by_owner` pages one owner's rows through that index. Owner
 type and ID are opaque, non-empty strings bounded to 512 bytes each. They are routing metadata, not provider identity
 or domain state.
 
@@ -649,7 +605,7 @@ commit. Callers still reconcile any interrupted command against its authoritativ
 ## Event Key Format
 
 ```
-{queue}:pending:{partition:04}:{encode_index_integer(timestamp)}:{enqueue_version:020}:{event_id}
+{queue}:pending:{partition:04}:{20-digit-encoded-timestamp}:{enqueue_version:020}:{event_id}
 {queue}:owner:{base64url(type)}:{base64url(id)}:{base64url(pending storage key)}
 tito:{queue}:cluster:nodes:{encode_index_string(node_id)}
 tito:{queue}:cluster:partitions:{partition:04}
@@ -691,6 +647,8 @@ Application-level primary-commit response loss, provider effects, backup and res
 application's complete-suite responsibility against the exact released Tito version.
 
 ## Release notes
+
+0.23.0 deletes `QueueNotifier`/`QueueNotification` (replacing `ClusterWorkerConfig.notification` with `poll_interval: Duration`), deletes `BatchClient` (dropping `prost` and `tonic`) and executes clean-snapshot `batch_get` and `scan` branches concurrently on lock-free `Snapshot`s, collapses `Queue::pull` from two TiKV scans into one (`start..partition_end`), fixes poison-row visibility by extracting due timestamps from storage keys to report `oldest_due_at` and `corrupt_rows`, introduces `QueueAck::{Ack, AlreadyAcked}` so outer `queue.ack()` runs only on `QueueAck::Ack`, and deletes `exact.rs` along with orphaned public APIs (`Read::with_private`, `get_exact_batch`, `Queue::delete_matching_in_tx`, `QueueDeletePage`, `first_tuple`, `read_unique_id`, `get_table`, `ClusterWorkerConfig::from_env`, `DBUuid`, `decode_index_integer`, `encode_index_integer`, `key_after`, `SCAN_RPC_*`, `MAX_EXACT_BATCH_KEYS`) while keeping `TitoModel::rebuild_index`.
 
 0.22.0 removes TiDB row storage, projected reads, and the TiDB DAG coprocessor (`TitoStorage`, `TitoModelTrait::storage()`, `read_fields*`, `row.rs`, `coprocessor.rs`), keeping `BatchCommands` multi-scan batching in `BatchClient`; keeps the queue strictly minimal (`publish`/`publish_in_tx`, `pull`, `ack`/`ack_in_tx` only, removing `QueueHandlerOutcome`, `reschedule`, `advance`, `replace_pending`, and `QueueEvent::rescheduled`); adds `PartitionQueueMetrics` on `ClusterWorkerConfig`; drives cluster leases from PD's `start_physical_ms` clock and monotonic local `Instant` checks; computes remembered index entries lazily on `update`/`remove` (parsing JSON only when `Part` indexes exist); raises `SHARED_FENCE_KEYS` from 16 to 64; and removes `deny_unknown_fields` from `QueueOwner` and `QueueEvent` for rolling upgrades.
 

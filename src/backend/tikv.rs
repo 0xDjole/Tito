@@ -1,13 +1,9 @@
-use crate::backend::batch::BatchClient;
 use crate::error::TitoError;
-use crate::exact::{self, ExactBatch};
 use crate::fence::{guard_keys, name_fence_keys, note_guard, note_name, note_write, Guards};
 use crate::index::RememberedEntry;
-use crate::queue::QueueNotification;
 use crate::read::{Guarded, Noted, RememberedRecord, Request, Rows};
 use crate::types::{
-    validate_delete_range, DBUuid, Guard, Sealed, TitoEngine, TitoKvPair, TitoTransaction,
-    TitoValue,
+    validate_delete_range, Guard, Sealed, TitoEngine, TitoKvPair, TitoTransaction, TitoValue,
 };
 use crate::utils::key_after_bytes;
 use async_trait::async_trait;
@@ -34,9 +30,9 @@ const TIMESTAMP_CHANNEL_CLOSED: &str = "TimestampRequest channel is closed";
 const SHORTEST_LOCK_LIFETIME_MS: i64 = 3_000;
 const LOCK_SCAN_LIMIT: u32 = 1_024;
 const TIKV_GRPC_MAX_DECODING_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
-pub const SCAN_RPC_BYTES: usize = 4 * 1024 * 1024;
-pub const SCAN_RPC_FIRST_ROWS: u32 = 16;
-pub const SCAN_RPC_MAX_ROWS: u32 = 4_096;
+const SCAN_RPC_BYTES: usize = 4 * 1024 * 1024;
+const SCAN_RPC_FIRST_ROWS: u32 = 16;
+const SCAN_RPC_MAX_ROWS: u32 = 4_096;
 const GRPC_RESOURCE_EXHAUSTED: i32 = 8;
 const GRPC_OUT_OF_RANGE: i32 = 11;
 
@@ -187,19 +183,6 @@ fn gc_safepoint(mut current: Timestamp, retention: Duration) -> Timestamp {
 pub struct TiKVBackend {
     pub client: Arc<TransactionClient>,
     pub active_transactions: Arc<Mutex<HashMap<String, TiKVTransaction>>>,
-    batch: Arc<BatchClient>,
-    notification: QueueNotification,
-}
-
-impl TiKVBackend {
-    pub fn with_notification(mut self, notification: QueueNotification) -> Self {
-        self.notification = notification;
-        self
-    }
-
-    pub fn notification(&self) -> &QueueNotification {
-        &self.notification
-    }
 }
 
 struct TransactionRegistration {
@@ -269,21 +252,20 @@ impl TitoEngine for TiKVBackend {
             .client
             .snapshot(tx.start_timestamp(), TransactionOptions::new_optimistic());
         Ok(TiKVTransaction {
-            id: DBUuid::new_v4().to_string(),
+            id: uuid::Uuid::new_v4().to_string(),
             inner: Arc::new(tokio::sync::Mutex::new(tx)),
             snapshot: Arc::new(tokio::sync::Mutex::new(snapshot)),
             client: self.client.clone(),
-            batch: self.batch.clone(),
             had_retryable_error: Arc::new(AtomicBool::new(false)),
             commit_started: Arc::new(AtomicBool::new(false)),
             wrote: Arc::new(AtomicBool::new(false)),
             guards: Arc::new(tokio::sync::Mutex::new(Guards::default())),
             records: Arc::new(std::sync::Mutex::new(HashMap::new())),
             written: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
+            existing: Arc::new(std::sync::Mutex::new(HashSet::new())),
             missing: Arc::new(std::sync::Mutex::new(HashSet::new())),
             inserts: Arc::new(std::sync::Mutex::new(HashMap::new())),
             refused: Arc::new(std::sync::Mutex::new(None)),
-            queue_wakes: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
             start_version,
             shared_fence_pick: rand::random(),
         })
@@ -324,17 +306,7 @@ impl TitoEngine for TiKVBackend {
             match result {
                 Ok(value) => match tx.clone().commit().await {
                     Ok(_) => {
-                        let wakes = {
-                            let mut guard = tx
-                                .queue_wakes
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            std::mem::take(&mut *guard)
-                        };
                         registration.finish().await;
-                        for (queue, partition) in wakes {
-                            self.notification.notify(&queue, partition);
-                        }
                         return Ok(value);
                     }
                     Err(e) => {
@@ -559,17 +531,16 @@ pub struct TiKVTransaction {
     pub inner: Arc<tokio::sync::Mutex<Transaction>>,
     snapshot: Arc<tokio::sync::Mutex<Snapshot>>,
     client: Arc<TransactionClient>,
-    batch: Arc<BatchClient>,
     pub had_retryable_error: Arc<AtomicBool>,
     commit_started: Arc<AtomicBool>,
     wrote: Arc<AtomicBool>,
     guards: Arc<tokio::sync::Mutex<Guards>>,
     records: Arc<std::sync::Mutex<HashMap<String, RememberedRecord>>>,
     written: Arc<std::sync::Mutex<BTreeSet<Vec<u8>>>>,
+    existing: Arc<std::sync::Mutex<HashSet<Vec<u8>>>>,
     missing: Arc<std::sync::Mutex<HashSet<Vec<u8>>>>,
     inserts: Arc<std::sync::Mutex<HashMap<Vec<u8>, TitoError>>>,
     refused: Arc<std::sync::Mutex<Option<TitoError>>>,
-    queue_wakes: Arc<std::sync::Mutex<BTreeSet<(String, u32)>>>,
     start_version: u64,
     shared_fence_pick: u64,
 }
@@ -697,6 +668,16 @@ impl TiKVTransaction {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(key);
+    }
+
+    fn note_existing<'a>(&self, keys: impl IntoIterator<Item = &'a [u8]>) {
+        let mut existing = self
+            .existing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for key in keys {
+            existing.insert(key.to_vec());
+        }
     }
 
     fn written_span(&self, guards: &[Vec<u8>]) -> Option<(Vec<u8>, Vec<u8>)> {
@@ -858,6 +839,21 @@ impl TiKVTransaction {
         value: Vec<u8>,
         taken: TitoError,
     ) -> Result<(), TitoError> {
+        let already_exists = self
+            .existing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(&key);
+        if already_exists {
+            let mut refused = self
+                .refused
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if refused.is_none() {
+                *refused = Some(taken.clone());
+            }
+            return Err(taken);
+        }
         let outcome = self.inner.lock().await.insert(key.clone(), value).await;
         match outcome {
             Ok(()) => {}
@@ -881,6 +877,7 @@ impl TiKVTransaction {
         }
         note_write(&mut *self.guards.lock().await, &key);
         self.note_key(&key);
+        self.note_existing([key.as_slice()]);
         self.wrote.store(true, Ordering::Release);
         self.inserts
             .lock()
@@ -917,37 +914,14 @@ impl TiKVTransaction {
                 }
             }
         }
-        let mixed = if !scans.is_empty()
-            && !self.wrote.load(Ordering::Acquire)
-            && self
-                .missing
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_empty()
-            && self
-                .records
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_empty()
-        {
-            let _snapshot = self.inner.lock().await;
-            if self.wrote.load(Ordering::Acquire) {
-                None
-            } else {
-                self.batch.mixed(&keys, &scans, self.start_version).await
-            }
+        let (found, pages) = if !self.wrote.load(Ordering::Acquire) {
+            let keys_fut = self.read_keys_on_snapshot(keys);
+            let scans_fut = futures::future::try_join_all(scans.into_iter().map(|scan| {
+                self.scan_pages_on_snapshot(scan.start, scan.end, scan.limit, scan.reverse)
+            }));
+            tokio::try_join!(keys_fut, scans_fut)?
         } else {
-            None
-        };
-        let (found, pages) = if let Some((found, pages)) = mixed {
-            let present = found.iter().map(|(key, _)| key).collect::<HashSet<_>>();
-            self.missing
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .extend(keys.into_iter().filter(|key| !present.contains(key)));
-            (found, pages)
-        } else {
-            let found = self.read_keys(keys, None).await?;
+            let found = self.read_keys(keys).await?;
             let mut pages = Vec::with_capacity(scans.len());
             for scan in scans {
                 let r#type = if scan.reverse {
@@ -985,11 +959,149 @@ impl TiKVTransaction {
         Ok(rows)
     }
 
-    async fn read_keys(
+    async fn read_keys_on_snapshot(&self, keys: Vec<Vec<u8>>) -> Result<Vec<TitoKvPair>, TitoError> {
+        let asked = {
+            let missing = self
+                .missing
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            keys.into_iter()
+                .filter(|key| !missing.contains(key))
+                .collect::<Vec<_>>()
+        };
+        if asked.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut snapshot = self.client.snapshot(
+            Timestamp::from_version(self.start_version),
+            TransactionOptions::new_optimistic(),
+        );
+        let mut chunks = vec![asked.clone()];
+        let mut found = Vec::new();
+        let mut attempt = 0;
+        while let Some(mut chunk) = chunks.pop() {
+            let request: Vec<tikv_client::Key> = chunk.iter().cloned().map(Into::into).collect();
+            let result = snapshot.batch_get(request).await.map(|pairs| {
+                pairs
+                    .map(|kv| (kv.0.into(), kv.1))
+                    .collect::<Vec<TitoKvPair>>()
+            });
+            match result {
+                Ok(pairs) => {
+                    found.extend(pairs);
+                }
+                Err(error) if chunk.len() > 1 && exceeds_message_limit(&error) => {
+                    let second = chunk.split_off(chunk.len() / 2);
+                    chunks.push(second);
+                    chunks.push(chunk);
+                }
+                Err(error) => {
+                    let owners = missing_lock_owners(&error);
+                    if let (Some(first), Some(last)) = (chunk.iter().min(), chunk.iter().max()) {
+                        let end = key_after_bytes(last);
+                        self.clear_expired_locks(owners, first, &end).await;
+                    }
+                    let pending = AtomicBool::new(false);
+                    let error = classify_tikv_error(error, "Batch get operation failed", &pending);
+                    attempt += 1;
+                    if !error.is_retryable() || attempt >= MAX_READ_LOCK_RESOLUTION_ATTEMPTS {
+                        if pending.load(Ordering::Relaxed) {
+                            self.had_retryable_error.store(true, Ordering::Relaxed);
+                        }
+                        return Err(error);
+                    }
+                    sleep(READ_LOCK_RESOLUTION_BACKOFF * attempt).await;
+                    chunks.push(chunk);
+                }
+            }
+        }
+        {
+            let present = found.iter().map(|(key, _)| key).collect::<HashSet<_>>();
+            self.note_existing(present.iter().map(|key| key.as_slice()));
+            self.missing
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .extend(asked.into_iter().filter(|key| !present.contains(key)));
+        }
+        Ok(found)
+    }
+
+    async fn scan_pages_on_snapshot(
         &self,
-        keys: Vec<Vec<u8>>,
-        mut budget: Option<usize>,
+        mut start: Vec<u8>,
+        mut end: Vec<u8>,
+        limit: u32,
+        reverse: bool,
     ) -> Result<Vec<TitoKvPair>, TitoError> {
+        let mut snapshot = self.client.snapshot(
+            Timestamp::from_version(self.start_version),
+            TransactionOptions::new_optimistic(),
+        );
+        let r#type = if reverse {
+            ScanType::Reverse
+        } else {
+            ScanType::Forward
+        };
+        let mut rows: Vec<TitoKvPair> = Vec::new();
+        let mut rpc_rows = SCAN_RPC_FIRST_ROWS;
+        while start < end {
+            let remaining = limit.saturating_sub(rows.len() as u32);
+            if remaining == 0 {
+                break;
+            }
+            let requested = remaining.min(rpc_rows);
+            let range: tikv_client::BoundRange = (start.clone()..end.clone()).into();
+            let page_result: Result<Vec<TitoKvPair>, tikv_client::Error> = if reverse {
+                snapshot
+                    .scan_reverse(range, requested)
+                    .await
+                    .map(|pairs| pairs.map(|kv| (kv.0.into(), kv.1)).collect())
+            } else {
+                snapshot
+                    .scan(range, requested)
+                    .await
+                    .map(|pairs| pairs.map(|kv| (kv.0.into(), kv.1)).collect())
+            };
+            let page: Vec<TitoKvPair> = match page_result {
+                Ok(pairs) => pairs,
+                Err(error) if requested > 1 && exceeds_message_limit(&error) => {
+                    rpc_rows = requested / 2;
+                    continue;
+                }
+                Err(error) => {
+                    let owners = missing_lock_owners(&error);
+                    self.clear_expired_locks(owners, &start, &end).await;
+                    return Err(classify_tikv_error(
+                        error,
+                        r#type.failure(),
+                        &self.had_retryable_error,
+                    ));
+                }
+            };
+            let full = page.len() >= requested as usize;
+            let Some((last, _)) = page.last() else {
+                break;
+            };
+            if reverse {
+                end = last.clone();
+            } else {
+                start = key_after_bytes(last);
+            }
+            rpc_rows = scan_rows_for(
+                page.iter()
+                    .map(|(key, value)| key.len() + value.len())
+                    .fold(0, usize::max),
+            );
+            rows.extend(page);
+            if !full {
+                break;
+            }
+        }
+        self.note_existing(rows.iter().map(|(key, _)| key.as_slice()));
+        Ok(rows)
+    }
+
+    async fn read_keys(&self, keys: Vec<Vec<u8>>) -> Result<Vec<TitoKvPair>, TitoError> {
         let asked = {
             let missing = self
                 .missing
@@ -1020,12 +1132,6 @@ impl TiKVTransaction {
                 });
             match result {
                 Ok(pairs) => {
-                    // Refuse oversized exact reads before accumulating split replies.
-                    if let Some(remaining) = &mut budget {
-                        for (_, value) in &pairs {
-                            exact::charge(remaining, value.len())?;
-                        }
-                    }
                     found.extend(pairs);
                 }
                 Err(error) if chunk.len() > 1 && exceeds_message_limit(&error) => {
@@ -1126,6 +1232,7 @@ impl TitoTransaction for TiKVTransaction {
             })?;
         note_write(&mut *self.guards.lock().await, key.as_ref());
         self.note_key(key.as_ref());
+        self.note_existing([key.as_ref()]);
         self.wrote.store(true, Ordering::Release);
         Ok(())
     }
@@ -1142,6 +1249,10 @@ impl TitoTransaction for TiKVTransaction {
             })?;
         note_write(&mut *self.guards.lock().await, key.as_ref());
         self.note_key(key.as_ref());
+        self.existing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(key.as_ref());
         self.wrote.store(true, Ordering::Release);
         Ok(())
     }
@@ -1195,31 +1306,12 @@ impl TitoTransaction for TiKVTransaction {
         .await
     }
 
-    async fn get_exact_batch(
-        &self,
-        prefix: &[u8],
-        keys: &[Vec<u8>],
-    ) -> Result<Vec<Option<TitoValue>>, TitoError> {
-        let batch = ExactBatch::new(prefix, keys)?;
-        let rows = match keys {
-            [] => return Ok(Vec::new()),
-            [key] => self
-                .get(key)
-                .await?
-                .map(|value| (key.clone(), value))
-                .into_iter()
-                .collect(),
-            _ => self.read_keys(batch.keys(), Some(batch.remaining)).await?,
-        };
-        batch.answer(rows)
-    }
-
     async fn get_keys<K: AsRef<[u8]> + Send>(
         &self,
         keys: Vec<K>,
         _sealed: Sealed,
     ) -> Result<Vec<TitoKvPair>, TitoError> {
-        self.read_keys(keys.iter().map(|key| key.as_ref().to_vec()).collect(), None)
+        self.read_keys(keys.iter().map(|key| key.as_ref().to_vec()).collect())
             .await
     }
 
@@ -1278,13 +1370,6 @@ impl TitoTransaction for TiKVTransaction {
             classify_tikv_error(e, "Transaction rollback failed", &self.had_retryable_error)
         })
     }
-
-    fn note_queue_wake(&self, queue: &str, partition: u32) {
-        self.queue_wakes
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert((queue.to_string(), partition));
-    }
 }
 
 pub struct TiKV;
@@ -1295,7 +1380,7 @@ impl TiKV {
             endpoints.iter().map(|s| s.as_ref().to_string()).collect();
         let client_config = tikv_client::Config::default()
             .with_grpc_max_decoding_message_size(TIKV_GRPC_MAX_DECODING_MESSAGE_BYTES);
-        let client = TransactionClient::new_with_config(endpoint_strings.clone(), client_config)
+        let client = TransactionClient::new_with_config(endpoint_strings, client_config)
             .await
             .map_err(|e| {
                 TitoError::ConnectionFailed(format!("Failed to connect to TiKV: {}", e))
@@ -1304,8 +1389,6 @@ impl TiKV {
         Ok(TiKVBackend {
             client: Arc::new(client),
             active_transactions: Arc::new(Mutex::new(HashMap::new())),
-            batch: Arc::new(BatchClient::new(endpoint_strings)),
-            notification: QueueNotification::default(),
         })
     }
 }

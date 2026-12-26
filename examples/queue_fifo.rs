@@ -4,12 +4,13 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tito::{
     queue::{
-        run_cluster_worker, ClusterWorkerConfig, QueueConfig, QueueEvent, QueueHandlerResult,
+        run_cluster_worker, ClusterWorkerConfig, QueueAck, QueueConfig, QueueEvent,
+        QueueHandlerResult,
     },
-    types::DBUuid,
     Queue, TiKV, TitoError,
 };
 use tokio::sync::broadcast;
+use uuid::Uuid;
 
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
 struct UserEvent {
@@ -30,7 +31,7 @@ async fn main() -> Result<(), TitoError> {
     println!("Publishing 5 events...\n");
 
     for i in 1..=5 {
-        let user_id = DBUuid::new_v4().to_string();
+        let user_id = Uuid::new_v4().to_string();
         let event = QueueEvent::new(
             format!("user:{}", user_id),
             UserEvent {
@@ -62,7 +63,7 @@ async fn main() -> Result<(), TitoError> {
                 count, event.payload.action, event.payload.name, event.payload.email,
             );
             tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-            Ok(())
+            Ok(QueueAck::Ack)
         }) as BoxFuture<'static, QueueHandlerResult>
     };
 

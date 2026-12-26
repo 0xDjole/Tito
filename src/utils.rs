@@ -24,11 +24,6 @@ pub fn prefix_end(prefix: String) -> String {
     String::new()
 }
 
-pub fn key_after(mut key: String) -> String {
-    key.push('\0');
-    key
-}
-
 pub(crate) fn prefix_end_bytes(prefix: &[u8]) -> Option<Vec<u8>> {
     let mut end = prefix.to_vec();
 

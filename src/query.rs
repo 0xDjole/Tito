@@ -163,30 +163,6 @@ impl<E: TitoEngine, T: TitoModelConstraints> IndexQueryBuilder<E, T> {
         })
     }
 
-    /// Seek one nonunique index key without fetching its value. Declare every field
-    /// after the equality prefix, excluding the record id. Use the returned tuple
-    /// as an excluded lower bound to skip all other entries in the same group.
-    pub async fn first_tuple(
-        &self,
-        types: &[TitoIndexFieldType],
-        tx: &E::Transaction,
-    ) -> Result<Option<Vec<TitoIndexField>>, TitoError> {
-        if self.descending || types.is_empty() {
-            return Err(TitoError::InvalidInput(
-                "A tuple seek requires a forward query and at least one remaining field".into(),
-            ));
-        }
-        let (range, _) = self.scan()?;
-        if range.start >= range.end {
-            return Ok(None);
-        }
-        let Some(key) = tx.scan_keys(range.start..range.end, 1).await?.pop() else {
-            return Ok(None);
-        };
-        let (tuple, _) = index::matched_tuple(&utf8_key(key)?, &self.index, &self.values, types)?;
-        Ok(Some(tuple))
-    }
-
     /// Read a forward page of nonunique keys without fetching their values.
     /// Declare all fields after the equality prefix, excluding the trailing ID.
     /// A full equality prefix uses an empty type list. Each item contains the

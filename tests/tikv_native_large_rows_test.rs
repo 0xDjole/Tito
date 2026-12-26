@@ -294,13 +294,10 @@ async fn native_index_entries_of_a_large_record_hold_full_copies_keys_only_and_p
         );
         for key in &full {
             assert_eq!(tx.get(key).await.unwrap(), Some(stored.clone()), "{key}");
+            let mut after = key.clone().into_bytes();
+            after.push(0);
             assert_eq!(
-                tx.scan(
-                    key.clone().into_bytes()..tito::key_after(key.clone()).into_bytes(),
-                    2
-                )
-                .await
-                .unwrap(),
+                tx.scan(key.clone().into_bytes()..after, 2).await.unwrap(),
                 vec![(key.clone().into_bytes(), stored.clone())],
                 "{key}"
             );

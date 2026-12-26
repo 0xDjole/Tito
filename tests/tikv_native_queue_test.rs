@@ -8,9 +8,8 @@ use std::time::Duration;
 use tito::backend::tikv::{TiKVBackend, TiKVTransaction};
 use tito::types::TitoTransaction;
 use tito::{
-    run_cluster_worker, ClusterWorkerConfig, Guard, Queue, QueueConfig, QueueEvent,
-    QueueHandlerResult, QueueNotification, QueueOwner, TitoEngine, TitoError, TitoIndex, TitoModel,
-    TitoModelTrait,
+    run_cluster_worker, ClusterWorkerConfig, Guard, Queue, QueueAck, QueueConfig, QueueEvent,
+    QueueHandlerResult, QueueOwner, TitoEngine, TitoError, TitoIndex, TitoModel, TitoModelTrait,
 };
 use tokio::sync::{broadcast, Mutex, Notify};
 use uuid::Uuid;
@@ -208,15 +207,13 @@ async fn native_a_queue_handler_acks_its_own_pending_row_inside_its_transaction(
                     .await
                     .push((event.pending_key.clone(), applied, pending, owned));
                 handled.notify_one();
-                Ok(())
+                Ok(QueueAck::AlreadyAcked)
             })
         };
         let (shutdown_tx, shutdown_rx) = broadcast::channel(1);
         let mut config = ClusterWorkerConfig::new(record_id(&run_id));
         config.heartbeat_interval = Duration::from_millis(20);
-        config.notification = QueueNotification::Polling {
-            poll_interval: Duration::from_millis(20),
-        };
+        config.poll_interval = Duration::from_millis(20);
         let handle = run_cluster_worker(queue.clone(), config, handler, shutdown_rx).await;
 
         handled.notified().await;

@@ -17,8 +17,8 @@ use crate::queue::test_engine::{
 };
 use crate::queue::{
     run_cluster_worker, ClusterPartitionAssignment, ClusterPartitions, ClusterWorkerConfig,
-    ClusterWorkerNode, PartitionQueueMetrics, Queue, QueueConfig, QueueEvent, QueueHandlerResult,
-    QueueNotification,
+    ClusterWorkerNode, PartitionQueueMetrics, Queue, QueueAck, QueueConfig, QueueEvent,
+    QueueHandlerResult,
 };
 use crate::types::TitoEngine;
 use crate::TitoError;
@@ -92,9 +92,7 @@ fn node_config(node_id: &str) -> ClusterWorkerConfig {
     ClusterWorkerConfig {
         node_id: node_id.to_string(),
         heartbeat_interval: Duration::from_millis(500),
-        notification: QueueNotification::Polling {
-            poll_interval: Duration::from_millis(50),
-        },
+        poll_interval: Duration::from_millis(50),
         handler_timeout: Duration::from_secs(60),
         lease_ttl: Duration::from_secs(3),
         stale_node_ttl: Duration::from_secs(60),
@@ -128,7 +126,7 @@ fn logging_handler(
         let log = log.clone();
         Box::pin(async move {
             log.push(node, &event, Moment::Started);
-            Ok(())
+            Ok(QueueAck::Ack)
         })
     }
 }
@@ -160,7 +158,7 @@ fn rescheduling_handler(
                     }
                 })
                 .await?;
-            Ok(())
+            Ok(QueueAck::AlreadyAcked)
         })
     }
 }
@@ -461,7 +459,7 @@ async fn cluster_handover_waits_for_the_event_in_progress_and_the_next_holder_ru
                     release.notified().await;
                 }
                 log.push("node-a", &event, Moment::Finished);
-                Ok(())
+                Ok(QueueAck::Ack)
             })
         }
     };
@@ -651,9 +649,7 @@ async fn cluster_worker_runs_a_chain_of_advances_without_waiting_its_poll_interv
         .await
         .unwrap();
     let mut config = node_config("node-a");
-    config.notification = QueueNotification::Polling {
-        poll_interval: Duration::from_secs(60 * 60),
-    };
+    config.poll_interval = Duration::from_secs(60 * 60);
     let handler = {
         let queue = queue.clone();
         let log = log.clone();
@@ -682,10 +678,10 @@ async fn cluster_worker_runs_a_chain_of_advances_without_waiting_its_poll_interv
                             }
                         })
                         .await?;
-                    return Ok(());
+                    return Ok(QueueAck::AlreadyAcked);
                 }
                 done.notify_one();
-                Ok(())
+                Ok(QueueAck::Ack)
             })
         }
     };
@@ -720,9 +716,7 @@ async fn cluster_worker_sleeps_its_poll_interval_between_passes_whose_events_all
         .await
         .unwrap();
     let mut config = node_config("node-a");
-    config.notification = QueueNotification::Polling {
-        poll_interval: Duration::from_secs(1),
-    };
+    config.poll_interval = Duration::from_secs(1);
     let handler = {
         let log = log.clone();
         move |event: QueueEvent<Work>| -> WorkRun {
@@ -784,7 +778,7 @@ async fn cluster_event_that_ran_on_two_servers_and_advanced_on_both_ends_with_on
                                 next.payload.step += 1;
                                 queue.publish_in_tx(next, &tx).await?;
                             }
-                            Ok::<_, TitoError>(())
+                            Ok::<_, TitoError>(QueueAck::AlreadyAcked)
                         }
                     })
                     .await
@@ -859,7 +853,7 @@ async fn cluster_worker_contains_handler_panic_and_redelivers_pending_invocation
                     panic!("simulated cluster handler panic");
                 }
                 processed.notify_one();
-                Ok(())
+                Ok(QueueAck::Ack)
             })
         }
     };
@@ -906,7 +900,7 @@ async fn cluster_worker_shutdown_drains_its_started_handler_and_gives_its_partit
                 log.push("node-a", &event, Moment::Started);
                 started.notify_one();
                 release.notified().await;
-                Ok(())
+                Ok(QueueAck::Ack)
             })
         }
     };
@@ -972,7 +966,7 @@ async fn cluster_worker_shutdown_bounds_a_blocked_handler_by_its_timeout() {
             Box::pin(async move {
                 started.notify_one();
                 std::future::pending::<()>().await;
-                Ok(())
+                Ok(QueueAck::Ack)
             })
         }
     };
@@ -1038,9 +1032,7 @@ async fn cluster_partition_worker_pulls_the_next_page_without_waiting_for_its_po
             .unwrap();
     }
     let mut config = node_config("node-a");
-    config.notification = QueueNotification::Polling {
-        poll_interval: Duration::from_secs(60 * 60),
-    };
+    config.poll_interval = Duration::from_secs(60 * 60);
     let log = Log::default();
     let (stop_tx, shutdown) = broadcast::channel(1);
     let worker = run_cluster_worker(
@@ -1111,15 +1103,13 @@ async fn partition_queue_metrics_records_head_due_retains_on_failure_and_clears_
                     })
                     .await?;
                 acked.notify_one();
-                Ok(())
+                Ok(QueueAck::AlreadyAcked)
             })
         }
     };
 
     let mut config = node_config("metrics-node");
-    config.notification = QueueNotification::Polling {
-        poll_interval: Duration::from_millis(40),
-    };
+    config.poll_interval = Duration::from_millis(40);
     config.metrics = Some(metrics.clone());
     let (stop_tx, shutdown) = broadcast::channel(1);
     let worker = run_cluster_worker(queue.clone(), config, handler, shutdown).await;
@@ -1198,7 +1188,7 @@ async fn cluster_heartbeat_and_step_use_pd_clock_and_idempotent_ack_with_handler
                     })
                     .await?;
                 done.notify_one();
-                Ok(())
+                Ok(QueueAck::AlreadyAcked)
             })
         }
     };
@@ -1213,4 +1203,84 @@ async fn cluster_heartbeat_and_step_use_pd_clock_and_idempotent_ack_with_handler
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].1.payload.step, 1);
     assert_eq!(pending[0].1.timestamp, future_ts);
+}
+
+#[tokio::test]
+async fn cluster_worker_skips_outer_ack_on_already_acked_and_reports_corrupt_metrics() {
+    let queue = cluster_queue(1).await;
+    let metrics = PartitionQueueMetrics::new();
+    let due = now() - 5_000;
+    queue
+        .publish(work("work:already-acked", "keep", due))
+        .await
+        .unwrap();
+    let storage_key = queue
+        .scan_by_status::<Work>(None, 10)
+        .await
+        .unwrap()
+        .events[0]
+        .0
+        .clone();
+
+    let handled = Arc::new(Notify::new());
+    let handler = {
+        let handled = handled.clone();
+        move |_event: QueueEvent<Work>| -> WorkRun {
+            let handled = handled.clone();
+            Box::pin(async move {
+                handled.notify_one();
+                Ok(QueueAck::AlreadyAcked)
+            })
+        }
+    };
+    let mut config = node_config("already-acked-node");
+    config.poll_interval = Duration::from_millis(50);
+    let (stop_tx, shutdown) = broadcast::channel(1);
+    let worker = run_cluster_worker(queue.clone(), config, handler, shutdown).await;
+    timeout(Duration::from_secs(15), handled.notified())
+        .await
+        .expect("handler ran");
+    sleep(Duration::from_millis(100)).await;
+    stop(stop_tx, worker).await;
+
+    assert!(
+        get_raw(&queue.engine, &storage_key).await.is_some(),
+        "AlreadyAcked must skip outer queue.ack()"
+    );
+    queue.ack(&storage_key).await.unwrap();
+
+    let poison_due = now() - 20_000;
+    let poison_key = queue.pending_key(0, poison_due, 0, "poison-cluster");
+    put_raw(&queue.engine, &poison_key, b"not-json".to_vec()).await;
+
+    let mut config = node_config("poison-metrics-node");
+    config.poll_interval = Duration::from_millis(40);
+    config.metrics = Some(metrics.clone());
+    let (stop_tx, shutdown) = broadcast::channel(1);
+    let worker = run_cluster_worker(
+        queue.clone(),
+        config,
+        logging_handler("poison-metrics-node", Log::default()),
+        shutdown,
+    )
+    .await;
+    timeout(Duration::from_secs(15), async {
+        loop {
+            if metrics.corrupt_rows_snapshot().get(&0).copied() == Some(1)
+                && metrics.oldest_due_snapshot().get(&0).copied() == Some(Some(poison_due))
+            {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("poison row metrics stay visible across empty passes");
+    sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        metrics.oldest_due_snapshot().get(&0).copied(),
+        Some(Some(poison_due))
+    );
+    assert_eq!(metrics.corrupt_rows_snapshot().get(&0).copied(), Some(1));
+    stop(stop_tx, worker).await;
 }
