@@ -33,6 +33,11 @@ async fn traffic() -> Traffic {
     }
 }
 
+#[allow(dead_code)]
+pub async fn traffic_snapshot() -> Traffic {
+    traffic().await
+}
+
 pub async fn measured<B>(engine: &TiKVBackend, note: B) -> (B::Output, Traffic, Duration)
 where
     B: Batch<Error = TitoError> + Clone,

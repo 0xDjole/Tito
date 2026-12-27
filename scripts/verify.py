@@ -36,11 +36,18 @@ max-open-files = 1024
 purge-threshold = "256MB"
 target-file-size = "32MB"
 """
-TITO_NATIVE_CASES = {
-    "native_mixed_reads_share_a_request_and_preserve_guards_and_pending_writes",
+PHASE_B_BINARIES = (
+    "tikv_native_unique_id_wire_test",
+    "tikv_native_mixed_read_test",
+)
+WIRE_FILTERSET = " | ".join(f"binary({name})" for name in PHASE_B_BINARIES)
+PHASE_A_FILTERSET = f"not ({WIRE_FILTERSET})"
+
+PHASE_A_CASES = {
     "native_reads_forty_one_mib_records_through_byte_bounded_requests",
     "native_index_entries_of_a_large_record_hold_full_copies_keys_only_and_parts",
     "native_a_save_under_the_bound_commits_its_copies_and_a_larger_one_is_refused_before_writing",
+    "native_scan_with_large_pending_writes_and_deletes_chunks_on_message_limit",
     "native_queue_pulls_and_acks_sixteen_one_mib_events",
     "native_a_queue_handler_acks_its_own_pending_row_inside_its_transaction",
     "native_a_duplicate_delivery_conflicts_on_the_pending_row_and_its_retry_skips",
@@ -73,6 +80,11 @@ TITO_NATIVE_CASES = {
     "native_an_id_only_unique_entry_holds_the_record_id_and_concurrent_claims_conflict",
     "native_a_key_change_frees_the_old_value_of_an_id_only_unique_index",
     "native_an_index_rebuild_writes_id_only_unique_entries_and_refuses_two_holders",
+}
+
+PHASE_B_CASES = {
+    "native_mixed_reads_share_a_request_and_preserve_guards_and_pending_writes",
+    "native_clean_snapshot_read_cache_hits_and_invalidates_on_write",
     "native_the_bytes_of_an_id_lookup_stay_flat_while_the_record_grows",
 }
 
@@ -83,17 +95,42 @@ def write_json(path, value):
     temporary.replace(path)
 
 
-def require_cases(output, cases):
-    passed = set(re.findall(r"^test (\S+) \.\.\. ok$", output, re.MULTILINE))
+def require_nextest_cases(output, cases):
+    passed = set(re.findall(r"^\s*PASS\s+\[[^\]]+\]\s+\S+\s+(\S+)$", output, re.MULTILINE))
     if not cases <= passed:
         raise RuntimeError(f"Mandatory cases did not pass: {sorted(cases - passed)}")
-    results = re.findall(
-        r"^test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored;",
+    summaries = re.findall(
+        r"^\s*Summary\s+\[[^\]]+\]\s+(\d+)\s+tests?\s+run:\s+(\d+)\s+passed(.*)$",
         output,
         re.MULTILINE,
     )
-    if not results or any(int(failed) or int(ignored) for _, failed, ignored in results):
-        raise RuntimeError("Verification requires every selected case with zero failures and zero ignored")
+    if len(summaries) != 1:
+        raise RuntimeError("Expected a single nextest summary line")
+    ran, ok, rest = summaries[0]
+    ran_count = int(ran)
+    ok_count = int(ok)
+    if ran_count == 0 or ok_count != ran_count or "failed" in rest or "timed out" in rest:
+        raise RuntimeError(
+            f"Verification requires every selected case to pass with zero failures: {summaries[0]}"
+        )
+    return ran_count
+
+
+def parse_nextest_list(output):
+    for line in output.splitlines():
+        line = line.strip()
+        if line.startswith("{") and '"rust-suites"' in line:
+            data = json.loads(line)
+            ignored = [
+                f"{suite_name}::{test_name}"
+                for suite_name, suite in data["rust-suites"].items()
+                for test_name, case in suite.get("testcases", {}).items()
+                if case.get("ignored")
+            ]
+            if ignored:
+                raise RuntimeError(f"Ignored tests are forbidden: {ignored}")
+            return int(data["test-count"])
+    raise RuntimeError("Could not parse cargo nextest list JSON output")
 
 
 def runtime_binary(path, name):
@@ -150,10 +187,11 @@ def cargo_target(root):
 
 
 class OwnedRuntime:
-    def __init__(self, artifacts, run_id, binaries):
+    def __init__(self, artifacts, run_id, binaries, use_wire=False):
         self.artifacts = artifacts
         self.run_id = run_id
         self.binaries = binaries
+        self.use_wire = use_wire
         self.processes = []
         self.data = None
         self.endpoint = None
@@ -167,6 +205,7 @@ class OwnedRuntime:
             self.artifacts / "runtime.json",
             {
                 "run_id": self.run_id,
+                "use_wire": self.use_wire,
                 "binaries": {name: str(path) for name, path in self.binaries.items()},
                 "data": str(self.data) if self.data else None,
                 "processes": [
@@ -200,15 +239,15 @@ class OwnedRuntime:
     def start(self):
         self.data = Path(tempfile.mkdtemp(prefix=f"{self.run_id}-"))
         self.persist()
+        port_count = 6 if self.use_wire else 4
         with contextlib.ExitStack() as reservations:
             ports = []
-            for _ in range(6):
+            for _ in range(port_count):
                 listener = reservations.enter_context(socket.socket())
                 listener.bind(("127.0.0.1", 0))
                 ports.append(listener.getsockname()[1])
-        client, peer, store, status, wire, stats = ports
+        client, peer, store, status = ports[:4]
         self.endpoint = f"http://127.0.0.1:{client}"
-        self.wire = f"127.0.0.1:{stats}"
         name = f"{self.run_id}-pd"
         self.persist()
         self.start_process(
@@ -225,17 +264,24 @@ class OwnedRuntime:
             ],
         )
         self.wait_member(name)
-        self.start_process(
-            f"{self.run_id}-wire",
-            Path(sys.executable),
-            [
-                "-I",
-                str(Path(__file__).resolve().parent / "wire.py"),
-                f"--listen={wire}",
-                f"--target={store}",
-                f"--stats={stats}",
-            ],
-        )
+        if self.use_wire:
+            wire, stats = ports[4], ports[5]
+            self.wire = f"127.0.0.1:{stats}"
+            self.start_process(
+                f"{self.run_id}-wire",
+                Path(sys.executable),
+                [
+                    "-I",
+                    str(Path(__file__).resolve().parent / "wire.py"),
+                    f"--listen={wire}",
+                    f"--target={store}",
+                    f"--stats={stats}",
+                ],
+            )
+            advertise = f"127.0.0.1:{wire}"
+        else:
+            self.wire = None
+            advertise = f"127.0.0.1:{store}"
         config = self.data / "tikv.toml"
         config.write_text(TIKV_CONFIG)
         self.start_process(
@@ -245,13 +291,13 @@ class OwnedRuntime:
                 f"--config={config}",
                 f"--pd={self.endpoint}",
                 f"--addr=127.0.0.1:{store}",
-                f"--advertise-addr=127.0.0.1:{wire}",
+                f"--advertise-addr={advertise}",
                 f"--status-addr=127.0.0.1:{status}",
                 f"--advertise-status-addr=127.0.0.1:{status}",
                 f"--data-dir={self.data / 'tikv'}",
             ],
         )
-        self.wait_store(f"127.0.0.1:{wire}")
+        self.wait_store(advertise)
 
     def exited(self):
         return [
@@ -364,10 +410,12 @@ class Verification:
                 "TITO_NATIVE_PD_URI", "TITO_NATIVE_RUN_ID", "TITO_NATIVE_WIRE_URI"
             }:
                 self.environment.pop(key)
-        self.environment["CARGO_BUILD_JOBS"] = "4"
-        self.environment["RUST_TEST_THREADS"] = "4"
+        jobs = str(min(os.cpu_count() or 4, 8))
+        self.environment["CARGO_BUILD_JOBS"] = jobs
+        self.environment["PAGER"] = "cat"
         self.environment["CARGO_TERM_COLOR"] = "never"
         self.environment["CARGO_TARGET_DIR"] = str(cargo_target(root))
+        self.test_threads = jobs
         self.phases = []
         self.current = None
         self.runtime = None
@@ -414,23 +462,91 @@ class Verification:
         self.assert_inputs()
         return path.read_text()
 
-    def verify(self):
-        self.command("tito-build", ["cargo", "test", "--locked", "--offline", "--all-targets", "--no-run"])
-        self.runtime = OwnedRuntime(self.artifacts / "runtime", self.run_id, self.binaries)
+    def run_phase(self, phase, use_wire, filterset, test_threads, cases):
+        self.runtime = OwnedRuntime(
+            self.artifacts / f"runtime-{phase}",
+            f"{self.run_id}-{phase}",
+            self.binaries,
+            use_wire=use_wire,
+        )
         try:
             self.runtime.start()
             environment = {
                 **self.environment,
                 "TITO_NATIVE_PD_URI": self.runtime.endpoint.removeprefix("http://"),
-                "TITO_NATIVE_RUN_ID": self.runtime.run_id,
-                "TITO_NATIVE_WIRE_URI": self.runtime.wire,
+                "TITO_NATIVE_RUN_ID": self.run_id,
             }
-            output = self.command("tito-all-targets", ["cargo", "test", "--locked", "--offline", "--all-targets"], environment)
-            require_cases(output, TITO_NATIVE_CASES)
+            if use_wire:
+                environment["TITO_NATIVE_WIRE_URI"] = self.runtime.wire
+            output = self.command(
+                f"tito-{phase}",
+                [
+                    "cargo",
+                    "nextest",
+                    "run",
+                    "--no-pager",
+                    "--locked",
+                    "--offline",
+                    "--all-targets",
+                    "--show-progress=none",
+                    "--status-level=pass",
+                    "--final-status-level=slow",
+                    "--test-threads",
+                    str(test_threads),
+                    "-E",
+                    filterset,
+                ],
+                environment,
+            )
+            return require_nextest_cases(output, cases)
         finally:
             self.runtime.close()
             self.runtime = None
-        print(f"Complete Tito verification passed; evidence: {self.artifacts}", flush=True)
+
+    def verify(self):
+        started = time.monotonic()
+        self.command(
+            "tito-build",
+            ["cargo", "nextest", "run", "--no-pager", "--locked", "--offline", "--all-targets", "--no-run"],
+        )
+        listed_output = self.command(
+            "tito-list",
+            [
+                "cargo",
+                "nextest",
+                "list",
+                "--no-pager",
+                "--locked",
+                "--offline",
+                "--all-targets",
+                "--message-format",
+                "json",
+            ],
+        )
+        total_listed = parse_nextest_list(listed_output)
+        ran_a = self.run_phase(
+            "direct",
+            use_wire=False,
+            filterset=PHASE_A_FILTERSET,
+            test_threads=self.test_threads,
+            cases=PHASE_A_CASES,
+        )
+        ran_b = self.run_phase(
+            "wire",
+            use_wire=True,
+            filterset=WIRE_FILTERSET,
+            test_threads=1,
+            cases=PHASE_B_CASES,
+        )
+        if ran_a + ran_b != total_listed:
+            raise RuntimeError(
+                f"Phase A ({ran_a}) + Phase B ({ran_b}) did not cover all {total_listed} listed tests"
+            )
+        elapsed = time.monotonic() - started
+        print(
+            f"Complete Tito verification passed ({ran_a} direct + {ran_b} wire = {total_listed} tests in {elapsed:.1f}s); evidence: {self.artifacts}",
+            flush=True,
+        )
 
 
 def interrupted(_signal, _frame):

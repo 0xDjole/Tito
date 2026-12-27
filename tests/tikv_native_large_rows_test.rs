@@ -557,3 +557,79 @@ async fn native_queue_pulls_and_acks_sixteen_one_mib_events() {
     .await
     .expect("The native large queue rows must finish within their owned run");
 }
+
+#[tokio::test]
+async fn native_scan_with_large_pending_writes_and_deletes_chunks_on_message_limit() {
+    const STORED_ROWS: usize = 40;
+    const DELETED_PREFIX: usize = 36;
+
+    let (endpoint, run_id) = native_endpoint();
+    tokio::time::timeout(Duration::from_secs(180), async move {
+        let engine = native_engine(endpoint).await;
+        let scope = format!("{run_id}-{}", Uuid::new_v4());
+        let start = format!("native-large-scan:{scope}:").into_bytes();
+        let end = tito::prefix_end(format!("native-large-scan:{scope}:")).into_bytes();
+        let key_at = |index: usize| format!("native-large-scan:{scope}:{index:03}").into_bytes();
+
+        // Commit 40 x 1 MiB rows (~40 MiB > 32 MiB gRPC limit) in batches.
+        for batch in (0..STORED_ROWS).collect::<Vec<_>>().chunks(10) {
+            let tx = engine.begin_transaction().await.unwrap();
+            for &index in batch {
+                tx.put(key_at(index), body(index, ROW_BYTES).into_bytes())
+                    .await
+                    .unwrap();
+            }
+            tx.commit().await.unwrap();
+        }
+
+        // In one transaction, delete 36 committed 1 MiB rows (hidden = 36, > 32 MiB in snapshot)
+        // and write 40 uncommitted 1 MiB rows (> 32 MiB in written) in the same range.
+        let tx = engine.begin_transaction().await.unwrap();
+        for index in 0..DELETED_PREFIX {
+            tx.delete(key_at(index)).await.unwrap();
+        }
+        for index in STORED_ROWS..(STORED_ROWS + 40) {
+            tx.put(key_at(index), body(index, ROW_BYTES).into_bytes())
+                .await
+                .unwrap();
+        }
+
+        let forward = tx.scan(start.clone()..end.clone(), 16).await.unwrap();
+        assert_eq!(forward.len(), 16);
+        for (offset, (key, value)) in forward.iter().enumerate() {
+            let index = DELETED_PREFIX + offset;
+            assert_eq!(key, &key_at(index));
+            assert_eq!(value.len(), ROW_BYTES);
+        }
+
+        let reverse = tx
+            .scan_reverse(start.clone()..end.clone(), 16)
+            .await
+            .unwrap();
+        assert_eq!(reverse.len(), 16);
+        for (offset, (key, value)) in reverse.iter().enumerate() {
+            let index = (STORED_ROWS + 40 - 1) - offset;
+            assert_eq!(key, &key_at(index));
+            assert_eq!(value.len(), ROW_BYTES);
+        }
+
+        let keys_only = tx.scan_keys(start.clone()..end.clone(), 50).await.unwrap();
+        assert_eq!(
+            keys_only,
+            (DELETED_PREFIX..(STORED_ROWS + 40))
+                .map(&key_at)
+                .collect::<Vec<_>>()
+        );
+        tx.rollback().await.unwrap();
+
+        for batch in (0..STORED_ROWS).collect::<Vec<_>>().chunks(10) {
+            let cleanup = engine.begin_transaction().await.unwrap();
+            for &index in batch {
+                cleanup.delete(key_at(index)).await.unwrap();
+            }
+            cleanup.commit().await.unwrap();
+        }
+    })
+    .await
+    .expect("The native large-scan chunking case must finish within its owned run");
+}

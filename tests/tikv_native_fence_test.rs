@@ -459,47 +459,97 @@ async fn native_index_reads_scans_and_misses_add_no_guard() {
 #[tokio::test]
 async fn native_two_transactions_reading_the_same_twenty_records_conflict_about_one_time_in_sixty_four(
 ) {
+    const BATCHES: usize = 32;
+    const PAIRS_PER_BATCH: usize = 30;
+    const TOTAL_PAIRS: usize = BATCHES * PAIRS_PER_BATCH;
+
     let (endpoint, run_id) = native_endpoint();
     tokio::time::timeout(Duration::from_secs(120), async move {
         let engine = native_engine(endpoint).await;
         let records = records_of(&engine);
-        let scope = record_id(&run_id);
-        let mut ids = Vec::new();
-        for _ in 0..20 {
-            ids.push(
-                created(&engine, &records, new_record(&run_id, &scope))
-                    .await
-                    .id,
-            );
-        }
 
-        let mut conflicts = 0;
-        for _ in 0..960 {
-            let first = engine.begin_transaction().await.unwrap();
-            let second = engine.begin_transaction().await.unwrap();
-            for tx in [&first, &second] {
-                assert_eq!(
-                    tx.batch_get(records.read_many(ids.clone(), Guard::Share))
-                        .await
-                        .unwrap()
-                        .len(),
-                    ids.len()
-                );
-                write_scratch(tx, &run_id).await;
+        let batch_tasks = (0..BATCHES).map(|_| {
+            let engine = engine.clone();
+            let records = records.clone();
+            let run_id = run_id.clone();
+            async move {
+                let scope = record_id(&run_id);
+                let batch_records: Vec<NativeRecord> = (0..20)
+                    .map(|_| new_record(&run_id, &scope))
+                    .collect();
+                let ids: Vec<String> = batch_records.iter().map(|r| r.id.clone()).collect();
+                engine
+                    .transaction(|tx| {
+                        let records = records.clone();
+                        let batch_records = batch_records.clone();
+                        async move {
+                            for record in &batch_records {
+                                records.create(record, &tx).await?;
+                            }
+                            Ok::<_, TitoError>(())
+                        }
+                    })
+                    .await
+                    .unwrap();
+
+                let mut batch_conflicts = 0;
+                for _ in 0..PAIRS_PER_BATCH {
+                    let (first, second) = tokio::join!(
+                        async {
+                            let tx = engine.begin_transaction().await.unwrap();
+                            assert_eq!(
+                                tx.batch_get(records.read_many(ids.clone(), Guard::Share))
+                                    .await
+                                    .unwrap()
+                                    .len(),
+                                ids.len()
+                            );
+                            write_scratch(&tx, &run_id).await;
+                            tx
+                        },
+                        async {
+                            let tx = engine.begin_transaction().await.unwrap();
+                            assert_eq!(
+                                tx.batch_get(records.read_many(ids.clone(), Guard::Share))
+                                    .await
+                                    .unwrap()
+                                    .len(),
+                                ids.len()
+                            );
+                            write_scratch(&tx, &run_id).await;
+                            tx
+                        }
+                    );
+                    assert!(committed(first).await);
+                    if !committed(second).await {
+                        batch_conflicts += 1;
+                    }
+                }
+
+                engine
+                    .transaction(|tx| {
+                        let records = records.clone();
+                        let ids = ids.clone();
+                        async move {
+                            let current = tx.batch_get(records.read_many(ids, Guard::None)).await?;
+                            for record in &current {
+                                records.remove(record, &tx).await?;
+                            }
+                            Ok::<_, TitoError>(())
+                        }
+                    })
+                    .await
+                    .unwrap();
+
+                batch_conflicts
             }
-            assert!(committed(first).await);
-            if !committed(second).await {
-                conflicts += 1;
-            }
-        }
+        });
+
+        let conflicts: usize = futures::future::join_all(batch_tasks).await.into_iter().sum();
         assert!(
             (3..=35).contains(&conflicts),
-            "{conflicts} of 960 pairs reading the same twenty records conflicted"
+            "{conflicts} of {TOTAL_PAIRS} pairs reading the same twenty records conflicted"
         );
-
-        for id in &ids {
-            remove(&engine, &records, id).await.unwrap();
-        }
     })
     .await
     .expect("The native shared read pairs must finish within their owned run");

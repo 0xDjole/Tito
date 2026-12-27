@@ -9,7 +9,7 @@ use crate::utils::key_after_bytes;
 use async_trait::async_trait;
 use futures::lock::Mutex;
 use rand::Rng;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,15 +33,68 @@ const TIKV_GRPC_MAX_DECODING_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
 const SCAN_RPC_BYTES: usize = 4 * 1024 * 1024;
 const SCAN_RPC_FIRST_ROWS: u32 = 16;
 const SCAN_RPC_MAX_ROWS: u32 = 4_096;
+const SNAPSHOT_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
 const GRPC_RESOURCE_EXHAUSTED: i32 = 8;
 const GRPC_OUT_OF_RANGE: i32 = 11;
 
+struct SnapshotCache {
+    entries: HashMap<Vec<u8>, Vec<u8>>,
+    order: VecDeque<Vec<u8>>,
+    bytes: usize,
+    max_bytes: usize,
+}
+
+impl SnapshotCache {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            bytes: 0,
+            max_bytes,
+        }
+    }
+
+    fn get(&self, key: &[u8]) -> Option<&Vec<u8>> {
+        self.entries.get(key)
+    }
+
+    fn insert(&mut self, key: Vec<u8>, value: Vec<u8>) {
+        if self.entries.contains_key(&key) {
+            return;
+        }
+        let entry_bytes = key.len().saturating_add(value.len());
+        if entry_bytes > self.max_bytes {
+            return;
+        }
+        while self.bytes.saturating_add(entry_bytes) > self.max_bytes {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest) {
+                self.bytes = self
+                    .bytes
+                    .saturating_sub(oldest.len().saturating_add(removed.len()));
+            }
+        }
+        self.bytes = self.bytes.saturating_add(entry_bytes);
+        self.order.push_back(key.clone());
+        self.entries.insert(key, value);
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.bytes = 0;
+    }
+}
+
+fn exceeds_grpc_code(code: i32) -> bool {
+    matches!(code, GRPC_RESOURCE_EXHAUSTED | GRPC_OUT_OF_RANGE)
+}
+
 fn exceeds_message_limit(error: &tikv_client::Error) -> bool {
     match error {
-        tikv_client::Error::GrpcAPI(status) => matches!(
-            i32::from(status.code()),
-            GRPC_RESOURCE_EXHAUSTED | GRPC_OUT_OF_RANGE
-        ),
+        tikv_client::Error::GrpcAPI(status) => exceeds_grpc_code(i32::from(status.code())),
         tikv_client::Error::MultipleKeyErrors(errors)
         | tikv_client::Error::ExtractedErrors(errors) => errors.iter().any(exceeds_message_limit),
         _ => false,
@@ -264,6 +317,9 @@ impl TitoEngine for TiKVBackend {
             written: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
             existing: Arc::new(std::sync::Mutex::new(HashSet::new())),
             missing: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            snapshot_cache: Arc::new(std::sync::Mutex::new(SnapshotCache::new(
+                SNAPSHOT_CACHE_MAX_BYTES,
+            ))),
             inserts: Arc::new(std::sync::Mutex::new(HashMap::new())),
             refused: Arc::new(std::sync::Mutex::new(None)),
             start_version,
@@ -523,6 +579,45 @@ mod tests {
         assert_eq!(saturated.physical, 0);
         assert_eq!(saturated.logical, 0);
     }
+
+    #[test]
+    fn snapshot_cache_evicts_oldest_within_memory_cap_and_clears() {
+        let mut cache = SnapshotCache::new(20);
+        cache.insert(b"k1".to_vec(), vec![b'a'; 8]); // 10 bytes
+        cache.insert(b"k2".to_vec(), vec![b'b'; 8]); // 10 bytes -> total 20
+        assert_eq!(cache.bytes, 20);
+        assert_eq!(cache.get(b"k1").map(Vec::len), Some(8));
+        assert_eq!(cache.get(b"k2").map(Vec::len), Some(8));
+
+        // Oversized entry (> max_bytes) is skipped without evicting cached entries.
+        cache.insert(b"big".to_vec(), vec![b'x'; 18]); // 21 bytes > 20
+        assert_eq!(cache.bytes, 20);
+        assert_eq!(cache.get(b"big"), None);
+        assert_eq!(cache.get(b"k1").map(Vec::len), Some(8));
+
+        // Inserting k3 (10 bytes) evicts oldest (k1).
+        cache.insert(b"k3".to_vec(), vec![b'c'; 8]);
+        assert_eq!(cache.bytes, 20);
+        assert_eq!(cache.get(b"k1"), None);
+        assert_eq!(cache.get(b"k2").map(Vec::len), Some(8));
+        assert_eq!(cache.get(b"k3").map(Vec::len), Some(8));
+
+        cache.clear();
+        assert_eq!(cache.bytes, 0);
+        assert_eq!(cache.get(b"k2"), None);
+        assert_eq!(cache.get(b"k3"), None);
+    }
+
+    #[test]
+    fn exceeds_message_limit_detects_resource_exhausted_and_out_of_range() {
+        assert!(exceeds_grpc_code(GRPC_RESOURCE_EXHAUSTED));
+        assert!(exceeds_grpc_code(GRPC_OUT_OF_RANGE));
+        assert!(!exceeds_grpc_code(14));
+        assert!(!exceeds_message_limit(&tikv_client::Error::Unimplemented));
+        assert!(!exceeds_message_limit(&tikv_client::Error::ExtractedErrors(
+            vec![tikv_client::Error::Unimplemented]
+        )));
+    }
 }
 
 #[derive(Clone)]
@@ -539,6 +634,7 @@ pub struct TiKVTransaction {
     written: Arc<std::sync::Mutex<BTreeSet<Vec<u8>>>>,
     existing: Arc<std::sync::Mutex<HashSet<Vec<u8>>>>,
     missing: Arc<std::sync::Mutex<HashSet<Vec<u8>>>>,
+    snapshot_cache: Arc<std::sync::Mutex<SnapshotCache>>,
     inserts: Arc<std::sync::Mutex<HashMap<Vec<u8>, TitoError>>>,
     refused: Arc<std::sync::Mutex<Option<TitoError>>>,
     start_version: u64,
@@ -573,6 +669,32 @@ impl TiKVTransaction {
         Ok(())
     }
 
+    async fn batch_get_written(
+        &self,
+        written: &BTreeSet<Vec<u8>>,
+    ) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, tikv_client::Error> {
+        let mut chunks = vec![written.iter().cloned().collect::<Vec<_>>()];
+        let mut visible = BTreeMap::new();
+        while let Some(mut chunk) = chunks.pop() {
+            let request: Vec<tikv_client::Key> = chunk.iter().cloned().map(Into::into).collect();
+            let result = self.inner.lock().await.batch_get(request).await;
+            match result {
+                Ok(pairs) => {
+                    for kv in pairs {
+                        visible.insert(kv.0.into(), kv.1);
+                    }
+                }
+                Err(error) if chunk.len() > 1 && exceeds_message_limit(&error) => {
+                    let second = chunk.split_off(chunk.len() / 2);
+                    chunks.push(second);
+                    chunks.push(chunk);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(visible)
+    }
+
     async fn scan_rpc(
         &self,
         start: &[u8],
@@ -580,9 +702,12 @@ impl TiKVTransaction {
         limit: u32,
         r#type: ScanType,
     ) -> Result<Vec<TitoKvPair>, tikv_client::Error> {
-        let range: tikv_client::BoundRange = (start.to_vec()..end.to_vec()).into();
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let written = self.written_between(start, end);
         if written.is_empty() {
+            let range: tikv_client::BoundRange = (start.to_vec()..end.to_vec()).into();
             let mut transaction = self.inner.lock().await;
             return match r#type {
                 ScanType::Keys => Ok(transaction
@@ -602,40 +727,67 @@ impl TiKVTransaction {
                     .collect()),
             };
         }
-        let visible: BTreeMap<Vec<u8>, Vec<u8>> = self
-            .inner
-            .lock()
-            .await
-            .batch_get(written.iter().cloned().collect::<Vec<_>>())
-            .await?
-            .map(|kv| (kv.0.into(), kv.1))
-            .collect();
+        let visible = self.batch_get_written(&written).await?;
         let hidden = u32::try_from(written.len() - visible.len()).unwrap_or(u32::MAX);
-        let fetch = limit.saturating_add(hidden);
-        let stored: Vec<TitoKvPair> = {
-            let mut snapshot = self.snapshot.lock().await;
+        let mut non_written: Vec<TitoKvPair> = Vec::new();
+        let mut scan_start = start.to_vec();
+        let mut scan_end = end.to_vec();
+        let mut chunk_rows = limit.saturating_add(hidden).clamp(1, SCAN_RPC_MAX_ROWS);
+        while scan_start < scan_end && non_written.len() < limit as usize {
+            let remaining_needed = limit.saturating_sub(non_written.len() as u32);
+            let requested = remaining_needed
+                .saturating_add(hidden)
+                .min(chunk_rows)
+                .max(1);
+            let range: tikv_client::BoundRange = (scan_start.clone()..scan_end.clone()).into();
+            let page_result: Result<Vec<TitoKvPair>, tikv_client::Error> = {
+                let mut snapshot = self.snapshot.lock().await;
+                match r#type {
+                    ScanType::Keys => snapshot
+                        .scan_keys(range, requested)
+                        .await
+                        .map(|keys| keys.map(|key| (key.into(), Vec::new())).collect()),
+                    ScanType::Forward => snapshot
+                        .scan(range, requested)
+                        .await
+                        .map(|pairs| pairs.map(|kv| (kv.0.into(), kv.1)).collect()),
+                    ScanType::Reverse => snapshot
+                        .scan_reverse(range, requested)
+                        .await
+                        .map(|pairs| pairs.map(|kv| (kv.0.into(), kv.1)).collect()),
+                }
+            };
+            let page = match page_result {
+                Ok(pairs) => pairs,
+                Err(error) if requested > 1 && exceeds_message_limit(&error) => {
+                    chunk_rows = requested / 2;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            let full = page.len() >= requested as usize;
+            let Some((last, _)) = page.last() else {
+                break;
+            };
             match r#type {
-                ScanType::Keys => snapshot
-                    .scan_keys(range, fetch)
-                    .await?
-                    .map(|key| (key.into(), Vec::new()))
-                    .collect(),
-                ScanType::Forward => snapshot
-                    .scan(range, fetch)
-                    .await?
-                    .map(|kv| (kv.0.into(), kv.1))
-                    .collect(),
-                ScanType::Reverse => snapshot
-                    .scan_reverse(range, fetch)
-                    .await?
-                    .map(|kv| (kv.0.into(), kv.1))
-                    .collect(),
+                ScanType::Forward | ScanType::Keys => scan_start = key_after_bytes(last),
+                ScanType::Reverse => scan_end = last.clone(),
             }
-        };
-        let mut rows: BTreeMap<Vec<u8>, Vec<u8>> = stored
-            .into_iter()
-            .filter(|(key, _)| !written.contains(key))
-            .collect();
+            let max_row_bytes = page
+                .iter()
+                .map(|(key, value)| key.len() + value.len())
+                .fold(0, usize::max);
+            for pair in page {
+                if !written.contains(&pair.0) {
+                    non_written.push(pair);
+                }
+            }
+            if !full {
+                break;
+            }
+            chunk_rows = scan_rows_for(max_row_bytes);
+        }
+        let mut rows: BTreeMap<Vec<u8>, Vec<u8>> = non_written.into_iter().collect();
         for (key, value) in visible {
             let value = match r#type {
                 ScanType::Keys => Vec::new(),
@@ -657,6 +809,14 @@ impl TiKVTransaction {
             .range(start.to_vec()..end.to_vec())
             .cloned()
             .collect()
+    }
+
+    fn mark_wrote(&self) {
+        self.wrote.store(true, Ordering::SeqCst);
+        self.snapshot_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
     }
 
     fn note_key(&self, key: &[u8]) {
@@ -878,7 +1038,7 @@ impl TiKVTransaction {
         note_write(&mut *self.guards.lock().await, &key);
         self.note_key(&key);
         self.note_existing([key.as_slice()]);
-        self.wrote.store(true, Ordering::Release);
+        self.mark_wrote();
         self.inserts
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -914,7 +1074,7 @@ impl TiKVTransaction {
                 }
             }
         }
-        let (found, pages) = if !self.wrote.load(Ordering::Acquire) {
+        let (found, pages) = if !self.wrote.load(Ordering::SeqCst) {
             let keys_fut = self.read_keys_on_snapshot(keys);
             let scans_fut = futures::future::try_join_all(scans.into_iter().map(|scan| {
                 self.scan_pages_on_snapshot(scan.start, scan.end, scan.limit, scan.reverse)
@@ -960,7 +1120,7 @@ impl TiKVTransaction {
     }
 
     async fn read_keys_on_snapshot(&self, keys: Vec<Vec<u8>>) -> Result<Vec<TitoKvPair>, TitoError> {
-        let asked = {
+        let unmissed = {
             let missing = self
                 .missing
                 .lock()
@@ -969,15 +1129,36 @@ impl TiKVTransaction {
                 .filter(|key| !missing.contains(key))
                 .collect::<Vec<_>>()
         };
-        if asked.is_empty() {
+        if unmissed.is_empty() {
             return Ok(Vec::new());
+        }
+        let mut found = Vec::new();
+        let mut asked = Vec::with_capacity(unmissed.len());
+        {
+            let cache = self
+                .snapshot_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let use_cache = !self.wrote.load(Ordering::SeqCst);
+            for key in unmissed {
+                if use_cache {
+                    if let Some(value) = cache.get(&key) {
+                        found.push((key, value.clone()));
+                        continue;
+                    }
+                }
+                asked.push(key);
+            }
+        }
+        if asked.is_empty() {
+            return Ok(found);
         }
         let mut snapshot = self.client.snapshot(
             Timestamp::from_version(self.start_version),
             TransactionOptions::new_optimistic(),
         );
         let mut chunks = vec![asked.clone()];
-        let mut found = Vec::new();
+        let mut fetched = Vec::new();
         let mut attempt = 0;
         while let Some(mut chunk) = chunks.pop() {
             let request: Vec<tikv_client::Key> = chunk.iter().cloned().map(Into::into).collect();
@@ -988,7 +1169,7 @@ impl TiKVTransaction {
             });
             match result {
                 Ok(pairs) => {
-                    found.extend(pairs);
+                    fetched.extend(pairs);
                 }
                 Err(error) if chunk.len() > 1 && exceeds_message_limit(&error) => {
                     let second = chunk.split_off(chunk.len() / 2);
@@ -1016,13 +1197,23 @@ impl TiKVTransaction {
             }
         }
         {
-            let present = found.iter().map(|(key, _)| key).collect::<HashSet<_>>();
+            let present = fetched.iter().map(|(key, _)| key).collect::<HashSet<_>>();
             self.note_existing(present.iter().map(|key| key.as_slice()));
             self.missing
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .extend(asked.into_iter().filter(|key| !present.contains(key)));
+            let mut cache = self
+                .snapshot_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !self.wrote.load(Ordering::SeqCst) {
+                for (key, value) in &fetched {
+                    cache.insert(key.clone(), value.clone());
+                }
+            }
         }
+        found.extend(fetched);
         Ok(found)
     }
 
@@ -1233,7 +1424,7 @@ impl TitoTransaction for TiKVTransaction {
         note_write(&mut *self.guards.lock().await, key.as_ref());
         self.note_key(key.as_ref());
         self.note_existing([key.as_ref()]);
-        self.wrote.store(true, Ordering::Release);
+        self.mark_wrote();
         Ok(())
     }
 
@@ -1253,7 +1444,7 @@ impl TitoTransaction for TiKVTransaction {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(key.as_ref());
-        self.wrote.store(true, Ordering::Release);
+        self.mark_wrote();
         Ok(())
     }
 

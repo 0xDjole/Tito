@@ -241,3 +241,112 @@ async fn native_mixed_reads_share_a_request_and_preserve_guards_and_pending_writ
     .await
     .expect("The mixed native case must finish on its owned store");
 }
+
+#[tokio::test]
+async fn native_clean_snapshot_read_cache_hits_and_invalidates_on_write() {
+    let (endpoint, run_id) = native_endpoint();
+    tokio::time::timeout(Duration::from_secs(60), async move {
+        let engine = native_engine(endpoint).await;
+        let model = engine.clone().model::<Entry>();
+        let scope = format!("{run_id}-cache-{}", Uuid::new_v4());
+        let first = Entry {
+            id: format!("{scope}-1"),
+            scope: scope.clone(),
+            position: 1,
+            label: "initial-a".into(),
+        };
+        let second = Entry {
+            id: format!("{scope}-2"),
+            scope: scope.clone(),
+            position: 2,
+            label: "initial-b".into(),
+        };
+        create(&engine, &model, &first).await.unwrap();
+        create(&engine, &model, &second).await.unwrap();
+
+        let mut by_order = model.query_by_index(BY_ORDER);
+        by_order.value(TitoIndexField::Text(scope.clone())).limit(Some(10));
+
+        let tx = engine.begin_transaction().await.unwrap();
+        // First read populates snapshot cache alongside parallel snapshot scan via try_join!.
+        let (a, b, page) = tx
+            .batch_get((
+                model.read(&first.id, Guard::None),
+                model.read(&second.id, Guard::None),
+                by_order.read(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(a, first);
+        assert_eq!(b, second);
+        assert_eq!(page.items, vec![first.clone(), second.clone()]);
+
+        // Repeated clean key reads must hit the in-memory snapshot cache with 0 wire requests.
+        let before = wire::traffic_snapshot().await;
+        let (a2, b2) = tx
+            .batch_get((
+                model.read(&first.id, Guard::None),
+                model.read(&second.id, Guard::None),
+            ))
+            .await
+            .unwrap();
+        let after = wire::traffic_snapshot().await;
+        assert_eq!(a2, first);
+        assert_eq!(b2, second);
+        assert_eq!(
+            after.requests - before.requests,
+            0,
+            "Clean snapshot read cache must serve repeated key reads without TiKV RPCs"
+        );
+
+        // External committed update must not be visible at this snapshot, and cache stays consistent.
+        let updated_external = Entry {
+            label: "external".into(),
+            ..second.clone()
+        };
+        engine
+            .transaction(|ext| {
+                let model = model.clone();
+                let updated_external = updated_external.clone();
+                async move {
+                    let old = ext.batch_get(model.read(&updated_external.id, Guard::None)).await?;
+                    model.update(&old, &updated_external, &ext).await
+                }
+            })
+            .await
+            .unwrap();
+        let b3 = tx.batch_get(model.read(&second.id, Guard::None)).await.unwrap();
+        assert_eq!(b3, second);
+
+        // Writing flips `wrote` true and invalidates the clean-snapshot cache.
+        let updated_local = Entry {
+            label: "updated-local".into(),
+            ..first.clone()
+        };
+        model.update(&a, &updated_local, &tx).await.unwrap();
+        let (a_after_write, b_after_write) = tx
+            .batch_get((
+                model.read(&first.id, Guard::None),
+                model.read(&second.id, Guard::None),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(a_after_write, updated_local);
+        assert_eq!(b_after_write, second);
+
+        // Deleting also sees None immediately rather than stale cached bytes.
+        model.remove(&updated_local, &tx).await.unwrap();
+        assert_eq!(
+            tx.batch_get(model.read_maybe(&first.id, Guard::None))
+                .await
+                .unwrap(),
+            None
+        );
+
+        tx.rollback().await.unwrap();
+        remove(&engine, &model, &first.id).await.unwrap();
+        remove(&engine, &model, &second.id).await.unwrap();
+    })
+    .await
+    .expect("Clean snapshot read cache test must finish within deadline");
+}

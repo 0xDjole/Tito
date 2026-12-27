@@ -91,10 +91,10 @@ async fn cluster_queue(partition_count: u32) -> Arc<Queue<TiKVBackend>> {
 fn node_config(node_id: &str) -> ClusterWorkerConfig {
     ClusterWorkerConfig {
         node_id: node_id.to_string(),
-        heartbeat_interval: Duration::from_millis(500),
+        heartbeat_interval: Duration::from_millis(100),
         poll_interval: Duration::from_millis(50),
         handler_timeout: Duration::from_secs(60),
-        lease_ttl: Duration::from_secs(3),
+        lease_ttl: Duration::from_millis(400),
         stale_node_ttl: Duration::from_secs(60),
         metrics: None,
     }
