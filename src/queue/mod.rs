@@ -809,6 +809,39 @@ impl<E: TitoEngine> Queue<E> {
         }
         Ok(())
     }
+
+    fn partition_is_addressable(partition: u32) -> bool {
+        u64::from(partition) < 10_u64.pow(PARTITION_DIGITS as u32)
+    }
+
+    pub fn pending_partition_of(&self, storage_key: &str) -> Option<u32> {
+        let remainder = storage_key.strip_prefix(&self.pending_prefix())?;
+        let (partition, _) = remainder.split_once(':')?;
+        if partition.len() != PARTITION_DIGITS
+            || !partition.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return None;
+        }
+        partition.parse().ok()
+    }
+
+    pub async fn first_pending_at_or_above(
+        &self,
+        partition: u32,
+    ) -> Result<Option<(String, QueueEvent<Value>)>, TitoError> {
+        if !Self::partition_is_addressable(partition) {
+            return Ok(None);
+        }
+        let start = format!(
+            "{}{partition:0width$}:",
+            self.pending_prefix(),
+            width = PARTITION_DIGITS
+        );
+        let page = self
+            .scan_by_status::<Value>(Some(start.into_bytes()), 1)
+            .await?;
+        Ok(page.events.into_iter().next())
+    }
 }
 
 #[cfg(test)]

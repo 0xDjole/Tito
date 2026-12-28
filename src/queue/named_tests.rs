@@ -342,3 +342,156 @@ async fn guarded_pending_load_rebinds_only_the_exact_invocation_and_fences_repla
         .is_empty());
     assert!(get_raw(&engine, &replacement).await.is_none());
 }
+
+#[tokio::test]
+async fn pending_partition_of_parses_only_matching_queue_pending_keys() {
+    let engine = native_engine().await;
+    let base = unique_queue_name("part");
+    let queue = Queue::new(engine.clone(), QueueConfig::new(8).with_name(&base).unwrap());
+    let sibling = named(&engine, &format!("{base}-x"));
+    let owner = QueueOwner::new("space", "one").unwrap();
+
+    let event = QueueEvent::new("work:item", Value::from(1), 100).with_owner(owner.clone());
+    let expected_partition = queue.partition_for_key(&event.key);
+    queue.publish(event.clone()).await.unwrap();
+
+    let (real_key, _) = queue
+        .scan_by_status::<Value>(None, 10)
+        .await
+        .unwrap()
+        .events
+        .pop()
+        .unwrap();
+
+    assert_eq!(queue.pending_partition_of(&real_key), Some(expected_partition));
+    assert_eq!(sibling.pending_partition_of(&real_key), None);
+    assert_eq!(
+        queue.pending_partition_of(&queue.pending_key(0, -1, 0, "evt-0")),
+        Some(0)
+    );
+    assert_eq!(
+        queue.pending_partition_of(&queue.pending_key(42, 0, 7, "evt-42")),
+        Some(42)
+    );
+    assert_eq!(
+        queue.pending_partition_of(&queue.pending_key(9_999, i64::MAX, 1, "evt-max")),
+        Some(9_999)
+    );
+    assert_eq!(
+        queue.pending_partition_of(&sibling.pending_key(1, 0, 0, "evt-other")),
+        None
+    );
+    assert_eq!(
+        queue.pending_partition_of(
+            &queue
+                .owner_index_key(&owner, real_key.as_bytes())
+                .unwrap()
+        ),
+        None
+    );
+    for invalid in [
+        String::new(),
+        format!("{}:pending:0001", queue.config.name()),
+        format!("{}:pending:001:rest", queue.config.name()),
+        format!("{}:pending:00001:rest", queue.config.name()),
+        format!("{}:pending:00a1:rest", queue.config.name()),
+        format!("{}:other:0001:rest", queue.config.name()),
+    ] {
+        assert_eq!(queue.pending_partition_of(&invalid), None, "{invalid}");
+    }
+}
+
+#[tokio::test]
+async fn first_pending_at_or_above_scans_from_addressable_partition_boundary() {
+    let engine = native_engine().await;
+    let queue = Queue::new(
+        engine.clone(),
+        QueueConfig::new(8)
+            .with_name(unique_queue_name("above"))
+            .unwrap(),
+    );
+    let other = Queue::new(
+        engine.clone(),
+        QueueConfig::new(8)
+            .with_name(unique_queue_name("above-other"))
+            .unwrap(),
+    );
+
+    let key_for_partition = |target: u32| -> String {
+        (0_u32..)
+            .map(|i| format!("key:{i}"))
+            .find(|candidate| queue.partition_for_key(candidate) == target)
+            .unwrap()
+    };
+
+    assert!(queue.first_pending_at_or_above(0).await.unwrap().is_none());
+    assert!(queue.first_pending_at_or_above(10_000).await.unwrap().is_none());
+
+    let p1_key = key_for_partition(1);
+    let p3_key = key_for_partition(3);
+    let p6_key = key_for_partition(6);
+
+    other
+        .publish(QueueEvent::new(&p6_key, Value::from("other"), 0))
+        .await
+        .unwrap();
+    assert!(queue.first_pending_at_or_above(0).await.unwrap().is_none());
+
+    let p1_event = QueueEvent::new(&p1_key, Value::from("p1"), -100);
+    queue.publish(p1_event.clone()).await.unwrap();
+
+    let (found_key, found_event) = queue.first_pending_at_or_above(0).await.unwrap().unwrap();
+    assert_eq!(queue.pending_partition_of(&found_key), Some(1));
+    assert_eq!(found_event.id, p1_event.id);
+    assert_eq!(
+        queue
+            .first_pending_at_or_above(1)
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .id,
+        p1_event.id
+    );
+    assert!(queue.first_pending_at_or_above(2).await.unwrap().is_none());
+
+    let p6_event = QueueEvent::new(&p6_key, Value::from("p6-future"), i64::MAX);
+    queue.publish(p6_event.clone()).await.unwrap();
+
+    for boundary in [2, 6] {
+        let (key, event) = queue
+            .first_pending_at_or_above(boundary)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(queue.pending_partition_of(&key), Some(6));
+        assert_eq!(event.id, p6_event.id);
+        assert_eq!(event.payload, Value::from("p6-future"));
+    }
+    assert!(queue.first_pending_at_or_above(7).await.unwrap().is_none());
+    assert!(queue.first_pending_at_or_above(10_000).await.unwrap().is_none());
+    assert!(queue
+        .first_pending_at_or_above(u32::MAX)
+        .await
+        .unwrap()
+        .is_none());
+
+    let p3_event = QueueEvent::new(&p3_key, Value::from("p3"), 50);
+    queue.publish(p3_event.clone()).await.unwrap();
+
+    let (key_from_2, event_from_2) = queue.first_pending_at_or_above(2).await.unwrap().unwrap();
+    assert_eq!(queue.pending_partition_of(&key_from_2), Some(3));
+    assert_eq!(event_from_2.id, p3_event.id);
+
+    let (key_from_4, event_from_4) = queue.first_pending_at_or_above(4).await.unwrap().unwrap();
+    assert_eq!(queue.pending_partition_of(&key_from_4), Some(6));
+    assert_eq!(event_from_4.id, p6_event.id);
+
+    let corrupt_p7 = queue.pending_key(7, 0, 0, "corrupt");
+    put_raw(&engine, &corrupt_p7, b"not-json".to_vec()).await;
+    assert!(matches!(
+        queue.first_pending_at_or_above(7).await,
+        Err(TitoError::DeserializationFailed(_))
+    ));
+    assert!(queue.first_pending_at_or_above(8).await.unwrap().is_none());
+}
