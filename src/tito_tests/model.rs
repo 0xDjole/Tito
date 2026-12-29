@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::backend::tikv::{TiKVBackend, TiKVTransaction};
-use crate::fence::SHARED_FENCE_KEYS;
+use crate::fence::{DEFAULT_SHARED_FENCE_KEYS, NAME_SHARED_FENCE_KEYS};
 use crate::queue::test_engine::{get_raw, keys_with_prefix, native_engine, put_raw};
 use crate::types::{TitoEngine, TitoModelConstraints, TitoTransaction};
 use crate::{
@@ -216,18 +216,22 @@ fn unread(key: &str) -> String {
     format!("Record '{key}' was not read in this transaction")
 }
 
-fn fence_keys(table: &str, id: &str) -> Vec<String> {
+fn fence_keys_with(table: &str, id: &str, shared_count: u16) -> Vec<String> {
     let base = format!(
         "fence:{}:{}",
         encode_index_string(table),
         encode_index_string(id)
     );
-    let mut keys = (0..SHARED_FENCE_KEYS)
+    let mut keys = (0..shared_count)
         .map(|number| format!("{base}:{number}"))
         .collect::<Vec<_>>();
     keys.push(format!("{base}:exclusive"));
     keys.sort();
     keys
+}
+
+fn fence_keys(table: &str, id: &str) -> Vec<String> {
+    fence_keys_with(table, id, DEFAULT_SHARED_FENCE_KEYS)
 }
 
 fn exclusive_key(table: &str, id: &str) -> String {
@@ -245,12 +249,16 @@ fn deleted(all: &[String], left: &[String]) -> Vec<String> {
         .collect()
 }
 
-fn shared_number(key: &str) -> u16 {
+fn shared_number_with(key: &str, shared_count: u16) -> u16 {
     key.rsplit(':')
         .next()
         .and_then(|number| number.parse::<u16>().ok())
-        .filter(|number| *number < SHARED_FENCE_KEYS)
-        .expect("A shared fence key ends with a number below SHARED_FENCE_KEYS")
+        .filter(|number| *number < shared_count)
+        .expect("A shared fence key ends with a number below shared_count")
+}
+
+fn shared_number(key: &str) -> u16 {
+    shared_number_with(key, DEFAULT_SHARED_FENCE_KEYS)
 }
 
 async fn fences_left(engine: &TiKVBackend, table: &str, id: &str) -> Vec<String> {
@@ -1270,7 +1278,7 @@ async fn a_stored_record_that_does_not_decode_fails_every_read_of_it() {
 }
 
 #[tokio::test]
-async fn create_update_and_remove_each_delete_the_seventeen_escaped_fence_keys() {
+async fn create_update_and_remove_each_delete_the_escaped_fence_keys() {
     let engine = &native_engine().await;
     let shops = &engine.clone().model::<Shop>();
     let scope = &fresh_scope();
@@ -1280,7 +1288,7 @@ async fn create_update_and_remove_each_delete_the_seventeen_escaped_fence_keys()
         name: "Odd".to_string(),
     };
     let fences = &fence_keys("lib-model-shops", &odd.id);
-    assert_eq!(fences.len(), usize::from(SHARED_FENCE_KEYS) + 1);
+    assert_eq!(fences.len(), usize::from(DEFAULT_SHARED_FENCE_KEYS) + 1);
     assert!(fences.contains(&format!("fence:lib-model-shops:{scope}\\:a\\\\b:7")));
     assert_eq!(
         fences.last(),
@@ -1441,7 +1449,7 @@ async fn a_read_for_update_deletes_the_exclusive_fence_key_even_when_its_transac
         &fences_left(engine, "lib-model-shops", &b.id).await,
     );
     assert_eq!(b_gone.len(), 1, "{b_gone:?}");
-    assert!(shared_number(&b_gone[0]) < SHARED_FENCE_KEYS);
+    assert!(shared_number(&b_gone[0]) < DEFAULT_SHARED_FENCE_KEYS);
 }
 
 #[tokio::test]
@@ -1451,8 +1459,8 @@ async fn a_shared_name_deletes_one_of_its_fence_keys_and_a_changed_name_deletes_
     let name = &format!("lib-model-set:{scope}");
     let other = &format!("lib-model-set-beside:{scope}");
     let scratch = &format!("lib-model-scratch:{scope}");
-    let fences = fence_keys("", name);
-    let beside = fence_keys("", other);
+    let fences = fence_keys_with("", name, NAME_SHARED_FENCE_KEYS);
+    let beside = fence_keys_with("", other, NAME_SHARED_FENCE_KEYS);
     put_keys(engine, &[fences.clone(), beside.clone()].concat()).await;
 
     engine
@@ -1474,7 +1482,7 @@ async fn a_shared_name_deletes_one_of_its_fence_keys_and_a_changed_name_deletes_
         .unwrap();
     let gone = deleted(&fences, &fences_left(engine, "", name).await);
     assert_eq!(gone.len(), 1, "{gone:?}");
-    assert!(shared_number(&gone[0]) < SHARED_FENCE_KEYS);
+    assert!(shared_number_with(&gone[0], NAME_SHARED_FENCE_KEYS) < NAME_SHARED_FENCE_KEYS);
 
     put_keys(engine, &fences).await;
     engine
@@ -2251,4 +2259,82 @@ async fn lazy_remembered_entries_compute_on_mutation_for_part_and_non_part_index
         .map(|v| v["id"].clone()),
         Some(json!(m1.id))
     );
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct HotRecord {
+    id: String,
+    name: String,
+}
+
+impl TitoModelTrait for HotRecord {
+    fn indexes(&self) -> Vec<TitoIndex> {
+        Vec::new()
+    }
+
+    fn table() -> String {
+        "lib-model-hot".to_string()
+    }
+
+    fn id(&self) -> String {
+        self.id.clone()
+    }
+
+    fn shared_fence_keys() -> u16 {
+        64
+    }
+}
+
+#[tokio::test]
+async fn per_table_shared_fence_keys_uses_eight_by_default_and_sixty_four_when_overridden() {
+    let engine = &native_engine().await;
+    let shops = &engine.clone().model::<Shop>();
+    let hots = &engine.clone().model::<HotRecord>();
+    let scope = &fresh_scope();
+    let s = &shop(scope, "Default");
+    let hot = &HotRecord {
+        id: Uuid::new_v4().to_string(),
+        name: "Hot".to_string(),
+    };
+    let shop_fences = fence_keys_with("lib-model-shops", &s.id, 8);
+    let hot_fences = fence_keys_with("lib-model-hot", &hot.id, 64);
+    assert_eq!(shop_fences.len(), 9);
+    assert_eq!(hot_fences.len(), 65);
+    put_keys(engine, &[shop_fences.clone(), hot_fences.clone()].concat()).await;
+
+    engine
+        .transaction(|tx| async move {
+            shops.create(s, &tx).await?;
+            hots.create(hot, &tx).await
+        })
+        .await
+        .unwrap();
+
+    assert!(fences_left(engine, "lib-model-shops", &s.id)
+        .await
+        .is_empty());
+    assert!(fences_left(engine, "lib-model-hot", &hot.id)
+        .await
+        .is_empty());
+
+    put_keys(engine, &[shop_fences.clone(), hot_fences.clone()].concat()).await;
+    let scratch = &format!("lib-model-scratch:{scope}");
+    engine
+        .transaction(|tx| async move {
+            tx.batch_get((
+                shops.read(&s.id, Guard::Share),
+                hots.read(&hot.id, Guard::Share),
+            ))
+            .await?;
+            tx.put(scratch.as_bytes(), b"written").await
+        })
+        .await
+        .unwrap();
+
+    let shop_gone = deleted(&shop_fences, &fences_left(engine, "lib-model-shops", &s.id).await);
+    let hot_gone = deleted(&hot_fences, &fences_left(engine, "lib-model-hot", &hot.id).await);
+    assert_eq!(shop_gone.len(), 1);
+    assert_eq!(hot_gone.len(), 1);
+    assert!(shared_number_with(&shop_gone[0], 8) < 8);
+    assert!(shared_number_with(&hot_gone[0], 64) < 64);
 }

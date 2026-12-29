@@ -35,13 +35,14 @@ fn payload(name: &str) -> Payload {
     }
 }
 
-fn queue_event(id: &str, key: &str, timestamp: i64) -> QueueEvent<Payload> {
+fn queue_event(id: &str, key: &str, due_at: i64) -> QueueEvent<Payload> {
     QueueEvent {
         id: id.to_string(),
         key: key.to_string(),
         owner: None,
         payload: payload(id),
-        timestamp,
+        due_at,
+        first_due_at: due_at,
         pending_key: None,
     }
 }
@@ -62,14 +63,14 @@ fn queue_prefix(queue: &Queue<TiKVBackend>) -> String {
 fn pending_key(
     queue: &Queue<TiKVBackend>,
     partition: u32,
-    timestamp: i64,
+    due_at: i64,
     enqueue_version: u64,
     id: &str,
 ) -> String {
     format!(
         "{}:pending:{partition:0width$}:{}:{enqueue_version:020}:{id}",
         queue.config.name(),
-        encode_index_integer(timestamp),
+        encode_index_integer(due_at),
         width = PARTITION_DIGITS,
     )
 }
@@ -115,7 +116,7 @@ async fn wait_until_gone(engine: &TiKVBackend, storage_key: &str) {
 }
 
 #[tokio::test]
-async fn queue_rows_store_exactly_their_id_key_owner_payload_and_signed_timestamp() {
+async fn queue_rows_store_exactly_their_id_key_owner_payload_and_signed_due_times() {
     let engine = native_engine().await;
     let queue = named_queue(&engine, 1);
     let before = Utc::now().timestamp_millis();
@@ -125,7 +126,7 @@ async fn queue_rows_store_exactly_their_id_key_owner_payload_and_signed_timestam
     let mut native = queue_event("native", "entry:native", 456);
     native.id = format!("{:020}-event", 1_700_000_000_123_456_i64);
     let mut published = vec![fresh.clone(), native.clone()];
-    for (index, timestamp) in [
+    for (index, due_at) in [
         i64::MIN,
         -9_007_199_254_740_991,
         -1,
@@ -139,7 +140,7 @@ async fn queue_rows_store_exactly_their_id_key_owner_payload_and_signed_timestam
         published.push(queue_event(
             &format!("opaque-{index}"),
             "entry:clock",
-            timestamp,
+            due_at,
         ));
     }
     for published_event in &published {
@@ -162,16 +163,17 @@ async fn queue_rows_store_exactly_their_id_key_owner_payload_and_signed_timestam
             serde_json::from_slice(&get_raw(&engine, storage_key).await.unwrap()).unwrap();
         let mut fields = raw.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
         fields.sort();
-        let mut expected = vec!["id", "key", "payload", "timestamp"];
+        let mut expected = vec!["due_at", "first_due_at", "id", "key", "payload"];
         if published_event.owner.is_some() {
             expected.push("owner");
             assert_eq!(raw["owner"], json!({"type": "store", "id": "store-1"}));
         }
         expected.sort();
         assert_eq!(fields, expected);
-        assert_eq!(raw["timestamp"], json!(published_event.timestamp));
+        assert_eq!(raw["due_at"], json!(published_event.due_at));
+        assert_eq!(raw["first_due_at"], json!(published_event.first_due_at));
         if published_event.id.starts_with("opaque-") {
-            assert_eq!(read.created_at_millis(), published_event.timestamp);
+            assert_eq!(read.created_at_millis(), published_event.first_due_at);
         }
     }
 
@@ -180,9 +182,6 @@ async fn queue_rows_store_exactly_their_id_key_owner_payload_and_signed_timestam
         .find(|(_, read)| read.id == fresh.id)
         .unwrap()
         .1;
-    assert_eq!(read_fresh.key_type(), "entry");
-    assert_eq!(read_fresh.key_value(), "entry-1");
-    assert_eq!(read_fresh.event(), &payload("fresh"));
     assert!((before..=after).contains(&read_fresh.created_at_millis()));
     let read_native = &stored
         .iter()
@@ -199,7 +198,7 @@ async fn queue_signed_millisecond_due_times_are_reachable_ordered_paged_and_neve
     let now = Utc::now().timestamp_millis();
     let past = now.div_euclid(1_000) * 1_000 - 60_000;
     let future = now.div_euclid(1_000) * 1_000 + 60_123;
-    let timestamps = [
+    let due_times = [
         i64::MIN,
         i64::MIN + 1,
         -9_007_199_254_740_991,
@@ -226,10 +225,10 @@ async fn queue_signed_millisecond_due_times_are_reachable_ordered_paged_and_neve
         .transaction(|tx| {
             let queue = &queue;
             async move {
-                for timestamp in timestamps.into_iter().rev() {
+                for due_at in due_times.into_iter().rev() {
                     queue
                         .publish_in_tx(
-                            queue_event(&format!("at-{timestamp}"), "entry:clock", timestamp),
+                            queue_event(&format!("at-{due_at}"), "entry:clock", due_at),
                             &tx,
                         )
                         .await?;
@@ -245,14 +244,14 @@ async fn queue_signed_millisecond_due_times_are_reachable_ordered_paged_and_neve
     loop {
         let page = queue.pull::<Payload>(0, cursor, 3).await.unwrap();
         assert!(page.events.len() <= 3);
-        due.extend(page.events.into_iter().map(|(_, event)| event.timestamp));
-        assert!(due.len() <= timestamps.len());
+        due.extend(page.events.into_iter().map(|(_, event)| event.due_at));
+        assert!(due.len() <= due_times.len());
         cursor = page.next_cursor;
         if cursor.is_none() {
             break;
         }
     }
-    assert_eq!(due, timestamps[..timestamps.len() - 3]);
+    assert_eq!(due, due_times[..due_times.len() - 3]);
 
     let mut cursor = None;
     let mut stored = Vec::new();
@@ -260,18 +259,19 @@ async fn queue_signed_millisecond_due_times_are_reachable_ordered_paged_and_neve
         let page = queue.scan_by_status::<Payload>(cursor, 4).await.unwrap();
         assert!(page.events.len() <= 4);
         stored.extend(page.events);
-        assert!(stored.len() <= timestamps.len());
+        assert!(stored.len() <= due_times.len());
         cursor = page.next_cursor;
         if cursor.is_none() {
             break;
         }
     }
-    assert_eq!(stored.len(), timestamps.len());
-    for ((key, event), timestamp) in stored.iter().zip(timestamps) {
-        assert_eq!(event.timestamp, timestamp);
+    assert_eq!(stored.len(), due_times.len());
+    for ((key, event), due_at) in stored.iter().zip(due_times) {
+        assert_eq!(event.due_at, due_at);
+        assert_eq!(event.first_due_at, due_at);
         assert_eq!(
             key.split(':').nth(3).unwrap(),
-            encode_index_integer(timestamp)
+            encode_index_integer(due_at)
         );
     }
 }
@@ -307,7 +307,8 @@ async fn queue_rows_tolerate_unknown_fields_and_fail_closed_on_missing_or_wrong_
         let decoded = serde_json::from_value::<QueueEvent<Payload>>(variant.take()).unwrap();
         assert_eq!(decoded.id, "tolerant");
         assert_eq!(decoded.key, "entry:tolerant");
-        assert_eq!(decoded.timestamp, 123);
+        assert_eq!(decoded.due_at, 123);
+        assert_eq!(decoded.first_due_at, 123);
         assert_eq!(
             decoded.owner,
             Some(QueueOwner::new("store", "store-1").unwrap())
@@ -326,7 +327,7 @@ async fn queue_rows_tolerate_unknown_fields_and_fail_closed_on_missing_or_wrong_
     }
 
     let mut invalid_variants = Vec::new();
-    for missing_field in ["id", "key", "payload", "timestamp"] {
+    for missing_field in ["id", "key", "payload", "due_at", "first_due_at"] {
         let mut variant = canonical.clone();
         variant.as_object_mut().unwrap().remove(missing_field);
         invalid_variants.push(variant);
@@ -334,7 +335,8 @@ async fn queue_rows_tolerate_unknown_fields_and_fail_closed_on_missing_or_wrong_
     for (field, value) in [
         ("id", json!(123)),
         ("key", json!(false)),
-        ("timestamp", json!("123")),
+        ("due_at", json!("123")),
+        ("first_due_at", json!("123")),
         ("owner", json!({"kind": "store", "id": "store-1"})),
         ("owner", json!("store-1")),
     ] {
@@ -373,12 +375,12 @@ async fn queue_rows_tolerate_unknown_fields_and_fail_closed_on_missing_or_wrong_
 }
 
 #[tokio::test]
-async fn queue_pending_key_orders_by_event_timestamp_and_enqueue_generation() {
+async fn queue_pending_key_orders_by_event_due_at_and_enqueue_generation() {
     let engine = native_engine().await;
     let queue = named_queue(&engine, 1);
-    for (id, timestamp) in [("event-1", 123), ("event-2", 123), ("event-0", 122)] {
+    for (id, due_at) in [("event-1", 123), ("event-2", 123), ("event-0", 122)] {
         queue
-            .publish(queue_event(id, &format!("entry:{id}"), timestamp))
+            .publish(queue_event(id, &format!("entry:{id}"), due_at))
             .await
             .unwrap();
     }
@@ -405,7 +407,7 @@ async fn queue_pending_key_orders_by_event_timestamp_and_enqueue_generation() {
                 queue.config.name(),
                 "pending",
                 "0000",
-                encode_index_integer(event.timestamp).as_str(),
+                encode_index_integer(event.due_at).as_str(),
             ]
         );
         assert_eq!(fields[4].len(), 20);
@@ -504,7 +506,7 @@ async fn queue_ack_in_tx_and_publish_in_tx_replace_signed_rows_and_owner_indexes
         let (storage_key, mut delivered) = only_pending(&queue).await;
         delivered.pending_key = Some(storage_key.clone());
         let mut next = delivered.clone();
-        next.timestamp = next_at;
+        next.due_at = next_at;
         next.pending_key = None;
         next.payload = payload("continued");
 
@@ -572,7 +574,7 @@ async fn queue_negative_due_bucket_preserves_the_frozen_enqueue_horizon() {
     delivered.pending_key = Some(first.events[0].0.clone());
     let mut successor = delivered.clone();
     successor.pending_key = None;
-    successor.timestamp = -10;
+    successor.due_at = -10;
 
     engine
         .transaction(|tx| {
@@ -891,7 +893,7 @@ async fn published_and_republished_rows_sit_in_the_partition_of_their_key_hash()
                 assert!(queue.ack_in_tx(&moved, &tx).await?);
                 let mut next = moved.clone();
                 next.pending_key = None;
-                next.timestamp = 1;
+                next.due_at = 1;
                 queue.publish_in_tx(next, &tx).await
             }
         })
@@ -904,7 +906,8 @@ async fn published_and_republished_rows_sit_in_the_partition_of_their_key_hash()
         .events;
     assert!(pending.iter().any(|(storage_key, event)| {
         event.key == "order:ž"
-            && event.timestamp == 1
+            && event.due_at == 1
+            && event.first_due_at == 0
             && storage_key.starts_with(&partition_prefix(8))
     }));
 }

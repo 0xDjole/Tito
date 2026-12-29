@@ -583,19 +583,17 @@ mod tests {
     #[test]
     fn snapshot_cache_evicts_oldest_within_memory_cap_and_clears() {
         let mut cache = SnapshotCache::new(20);
-        cache.insert(b"k1".to_vec(), vec![b'a'; 8]); // 10 bytes
-        cache.insert(b"k2".to_vec(), vec![b'b'; 8]); // 10 bytes -> total 20
+        cache.insert(b"k1".to_vec(), vec![b'a'; 8]);
+        cache.insert(b"k2".to_vec(), vec![b'b'; 8]);
         assert_eq!(cache.bytes, 20);
         assert_eq!(cache.get(b"k1").map(Vec::len), Some(8));
         assert_eq!(cache.get(b"k2").map(Vec::len), Some(8));
 
-        // Oversized entry (> max_bytes) is skipped without evicting cached entries.
-        cache.insert(b"big".to_vec(), vec![b'x'; 18]); // 21 bytes > 20
+        cache.insert(b"big".to_vec(), vec![b'x'; 18]);
         assert_eq!(cache.bytes, 20);
         assert_eq!(cache.get(b"big"), None);
         assert_eq!(cache.get(b"k1").map(Vec::len), Some(8));
 
-        // Inserting k3 (10 bytes) evicts oldest (k1).
         cache.insert(b"k3".to_vec(), vec![b'c'; 8]);
         assert_eq!(cache.bytes, 20);
         assert_eq!(cache.get(b"k1"), None);
@@ -940,10 +938,22 @@ impl TiKVTransaction {
         if guard != Guard::None {
             let mut guards = self.guards.lock().await;
             for record in &records {
-                note_guard(&mut guards, &record.table, &record.id, guard);
+                note_guard(
+                    &mut guards,
+                    &record.table,
+                    &record.id,
+                    guard,
+                    record.shared_fence_keys,
+                );
             }
             for owner in &guarded {
-                note_guard(&mut guards, &owner.table, &owner.id, guard);
+                note_guard(
+                    &mut guards,
+                    &owner.table,
+                    &owner.id,
+                    guard,
+                    owner.shared_fence_keys,
+                );
             }
         }
         let mut memory = self

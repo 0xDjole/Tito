@@ -5,7 +5,6 @@ use crate::TitoError;
 pub const MAX_QUEUE_OWNER_COMPONENT_BYTES: usize = 512;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
 pub struct QueueOwner {
     pub r#type: String,
     pub id: String,
@@ -47,7 +46,6 @@ pub enum QueueAck {
 pub type QueueHandlerResult = Result<QueueAck, TitoError>;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct QueueEvent<T> {
     pub id: String,
@@ -55,7 +53,8 @@ pub struct QueueEvent<T> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<QueueOwner>,
     pub payload: T,
-    pub timestamp: i64,
+    pub due_at: i64,
+    pub first_due_at: i64,
     #[serde(skip)]
     pub pending_key: Option<String>,
 }
@@ -83,19 +82,16 @@ pub struct QueuePullPage<T> {
 }
 
 impl<T: Serialize + DeserializeOwned + Clone + Send + Sync + 'static> QueueEvent<T> {
-    pub fn new(key: impl Into<String>, payload: T, timestamp: i64) -> Self {
+    pub fn new(key: impl Into<String>, payload: T, due_at: i64) -> Self {
         Self {
             id: queue_event_id(),
             key: key.into(),
             owner: None,
             payload,
-            timestamp,
+            due_at,
+            first_due_at: due_at,
             pending_key: None,
         }
-    }
-
-    pub fn key_type(&self) -> &str {
-        self.key.split(':').next().unwrap_or(&self.key)
     }
 
     pub fn with_owner(mut self, owner: QueueOwner) -> Self {
@@ -103,20 +99,12 @@ impl<T: Serialize + DeserializeOwned + Clone + Send + Sync + 'static> QueueEvent
         self
     }
 
-    pub fn key_value(&self) -> &str {
-        self.key.split(':').nth(1).unwrap_or(&self.key)
-    }
-
-    pub fn event(&self) -> &T {
-        &self.payload
-    }
-
     pub fn created_at_millis(&self) -> i64 {
         self.id
             .split_once('-')
             .and_then(|(micros, _)| micros.parse::<i64>().ok())
             .map(|micros| micros / 1_000)
-            .unwrap_or(self.timestamp)
+            .unwrap_or(self.first_due_at)
     }
 }
 

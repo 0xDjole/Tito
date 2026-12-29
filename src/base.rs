@@ -89,6 +89,7 @@ pub(crate) fn noted_raw<T: TitoModelConstraints>(id: String, bytes: Vec<u8>) -> 
     Noted {
         table: T::table(),
         key: record_key::<T>(&id),
+        shared_fence_keys: T::shared_fence_keys(),
         entries: RememberedRecord::Raw {
             bytes,
             compute: index::remembered_entries_from_bytes::<T>,
@@ -198,7 +199,7 @@ async fn delete_fences<T: TitoModelConstraints>(
     id: &str,
     tx: &TiKVTransaction,
 ) -> Result<(), TitoError> {
-    for fence in record_fence_keys(&T::table(), id) {
+    for fence in record_fence_keys(&T::table(), id, T::shared_fence_keys()) {
         tx.delete(fence).await?;
     }
     Ok(())
@@ -310,6 +311,7 @@ impl<T: TitoModelConstraints> TitoModel<TiKVBackend, T> {
                 let guarded = vec![Guarded {
                     table: T::table(),
                     id: id.clone(),
+                    shared_fence_keys: T::shared_fence_keys(),
                 }];
                 Ok(Found {
                     value: Some(id),

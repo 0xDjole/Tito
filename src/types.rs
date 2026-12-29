@@ -170,6 +170,10 @@ pub trait TitoModelTrait {
     fn key_prefix() -> String {
         format!("table:{}", Self::table())
     }
+
+    fn shared_fence_keys() -> u16 {
+        crate::fence::DEFAULT_SHARED_FENCE_KEYS
+    }
 }
 
 #[derive(Default, Serialize, Debug)]

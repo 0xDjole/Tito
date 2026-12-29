@@ -70,7 +70,7 @@ async fn named_queue_transitions_and_clear_are_isolated() {
         .is_err());
     a_event.pending_key = Some(a_key.clone());
     let mut advanced = original.clone();
-    advanced.timestamp = 20;
+    advanced.due_at = 20;
     advanced.payload = serde_json::json!({"page": 2});
     engine
         .transaction(|tx| {
@@ -254,7 +254,7 @@ async fn guarded_pending_load_rebinds_only_the_exact_invocation_and_fences_repla
     let stored = get_raw(&engine, &key).await.unwrap();
     let corrupt = engine.begin_transaction().await.unwrap();
     let mut moved = event.clone();
-    moved.timestamp = 99;
+    moved.due_at = 99;
     corrupt
         .put(&key, serde_json::to_vec(&moved).unwrap())
         .await
@@ -295,7 +295,7 @@ async fn guarded_pending_load_rebinds_only_the_exact_invocation_and_fences_repla
     let mut delivered = current.clone();
     delivered.pending_key = Some(key.clone());
     let mut next = event.clone();
-    next.timestamp = 30;
+    next.due_at = 30;
     engine
         .transaction(|tx| {
             let queue = queue.clone();
@@ -331,7 +331,8 @@ async fn guarded_pending_load_rebinds_only_the_exact_invocation_and_fences_repla
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(live.timestamp, 30);
+    assert_eq!(live.due_at, 30);
+    assert_eq!(live.first_due_at, 10);
     assert!(queue.ack_in_tx(&live, &tx).await.unwrap());
     tx.commit().await.unwrap();
     assert!(queue

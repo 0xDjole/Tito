@@ -331,7 +331,6 @@ pub(crate) fn matched_tuple(
             }
         })
         .collect::<Result<Vec<_>, TitoError>>()?;
-    // A malformed escape or noncanonical number must never become the next seek bound.
     let mut canonical = encode_fields(&tuple);
     if !tuple.is_empty() {
         canonical.push(':');

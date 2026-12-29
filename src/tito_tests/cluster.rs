@@ -100,14 +100,14 @@ fn node_config(node_id: &str) -> ClusterWorkerConfig {
     }
 }
 
-fn work(key: &str, name: &str, timestamp: i64) -> QueueEvent<Work> {
+fn work(key: &str, name: &str, due_at: i64) -> QueueEvent<Work> {
     QueueEvent::new(
         key,
         Work {
             name: name.to_string(),
             step: 0,
         },
-        timestamp,
+        due_at,
     )
 }
 
@@ -151,7 +151,7 @@ fn rescheduling_handler(
                         if queue.ack_in_tx(&event, &tx).await? {
                             let mut next = event.clone();
                             next.pending_key = None;
-                            next.timestamp = now();
+                            next.due_at = now();
                             queue.publish_in_tx(next, &tx).await?;
                         }
                         Ok::<_, TitoError>(())
@@ -670,7 +670,7 @@ async fn cluster_worker_runs_a_chain_of_advances_without_waiting_its_poll_interv
                                 if queue.ack_in_tx(&event, &tx).await? {
                                     let mut next = event.clone();
                                     next.pending_key = None;
-                                    next.timestamp = now();
+                                    next.due_at = now();
                                     next.payload.step += 1;
                                     queue.publish_in_tx(next, &tx).await?;
                                 }
@@ -774,7 +774,7 @@ async fn cluster_event_that_ran_on_two_servers_and_advanced_on_both_ends_with_on
                             if queue.ack_in_tx(&event, &tx).await? {
                                 let mut next = event.clone();
                                 next.pending_key = None;
-                                next.timestamp = now() + 60 * 60 * 1_000;
+                                next.due_at = now() + 60 * 60 * 1_000;
                                 next.payload.step += 1;
                                 queue.publish_in_tx(next, &tx).await?;
                             }
@@ -807,7 +807,7 @@ async fn cluster_event_that_ran_on_two_servers_and_advanced_on_both_ends_with_on
                 assert!(queue.ack_in_tx(&delivered, &tx).await?);
                 let mut successor = delivered.clone();
                 successor.pending_key = None;
-                successor.timestamp = now() + 60 * 60 * 1_000;
+                successor.due_at = now() + 60 * 60 * 1_000;
                 successor.payload.step += 1;
                 queue.publish_in_tx(successor, &tx).await
             }
@@ -1179,7 +1179,7 @@ async fn cluster_heartbeat_and_step_use_pd_clock_and_idempotent_ack_with_handler
                             if queue.ack_in_tx(&event, &tx).await? {
                                 let mut next = event.clone();
                                 next.pending_key = None;
-                                next.timestamp = future_ts;
+                                next.due_at = future_ts;
                                 next.payload.step += 1;
                                 queue.publish_in_tx(next, &tx).await?;
                             }
@@ -1202,7 +1202,8 @@ async fn cluster_heartbeat_and_step_use_pd_clock_and_idempotent_ack_with_handler
     let pending = queue.scan_by_status::<Work>(None, 10).await.unwrap().events;
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].1.payload.step, 1);
-    assert_eq!(pending[0].1.timestamp, future_ts);
+    assert_eq!(pending[0].1.due_at, future_ts);
+    assert_eq!(pending[0].1.first_due_at, after - 1_000);
 }
 
 #[tokio::test]

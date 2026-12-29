@@ -54,6 +54,10 @@ impl TitoModelTrait for NativeRecord {
     fn id(&self) -> String {
         self.id.clone()
     }
+
+    fn shared_fence_keys() -> u16 {
+        64
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

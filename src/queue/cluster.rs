@@ -21,6 +21,7 @@ use crate::TitoError;
 pub struct PartitionQueueMetrics {
     oldest_due: Arc<std::sync::Mutex<BTreeMap<u32, Option<i64>>>>,
     corrupt_rows: Arc<std::sync::Mutex<BTreeMap<u32, u64>>>,
+    pull_failures: Arc<std::sync::Mutex<BTreeMap<u32, u64>>>,
 }
 
 impl PartitionQueueMetrics {
@@ -42,6 +43,13 @@ impl PartitionQueueMetrics {
             .clone()
     }
 
+    pub fn pull_failures_snapshot(&self) -> BTreeMap<u32, u64> {
+        self.pull_failures
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
     pub(crate) fn record(&self, partition: u32, oldest_due_ms: Option<i64>, corrupt_rows: u64) {
         self.oldest_due
             .lock()
@@ -51,6 +59,15 @@ impl PartitionQueueMetrics {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(partition, corrupt_rows);
+    }
+
+    pub(crate) fn record_pull_failure(&self, partition: u32) {
+        let mut pull_failures = self
+            .pull_failures
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let count = pull_failures.entry(partition).or_insert(0);
+        *count = count.saturating_add(1);
     }
 
     pub(crate) fn clear(&self, partition: u32) {
@@ -649,6 +666,9 @@ async fn run_partition_worker<E, T, H>(
         + Sync
         + 'static,
 {
+    const FULL_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+    const RETRY_LOOKBACK_MILLIS: i64 = 60_000;
+
     let _metrics_guard = PartitionMetricsGuard {
         metrics: config.metrics.clone(),
         partition,
@@ -658,31 +678,52 @@ async fn run_partition_worker<E, T, H>(
     let mut finished_in_pass = false;
     let mut pass_had_failure = false;
     let mut pass_corrupt_rows: u64 = 0;
+    let mut pass_oldest_waiting: Option<i64> = None;
+    let mut next_pass_from_due_at: i64 = i64::MIN;
+    let mut last_full_sweep: Option<Instant> = None;
 
     loop {
         if !partition_still_held(&stop, &heartbeat, stop_after) {
             return;
         }
 
+        let is_head = cursor.is_none();
+        let full_sweep = is_head
+            && last_full_sweep.is_none_or(|last| last.elapsed() >= FULL_SWEEP_INTERVAL);
+        let from_due_at = if full_sweep {
+            i64::MIN
+        } else {
+            next_pass_from_due_at
+        };
+
         let pull = tokio::select! {
             biased;
             _ = stop.changed() => return,
-            pull = queue.pull::<T>(partition, cursor.clone(), 50) => pull,
+            pull = queue.pull_from::<T>(partition, cursor.clone(), 50, from_due_at) => pull,
         };
 
-        let is_head = cursor.is_none();
         let wait = match pull {
             Ok(page) => {
                 cursor = page.next_cursor;
                 let next_due_at = page.next_due_at;
                 if is_head {
+                    if full_sweep {
+                        last_full_sweep = Some(Instant::now());
+                    }
                     pass_had_failure = false;
                     pass_corrupt_rows = page.corrupt_rows;
+                    pass_oldest_waiting = (page.corrupt_rows > 0)
+                        .then_some(page.oldest_due_at)
+                        .flatten();
                     if let Some(metrics) = &config.metrics {
                         metrics.record(partition, page.oldest_due_at, page.corrupt_rows);
                     }
                 } else if page.corrupt_rows > 0 {
                     pass_corrupt_rows = pass_corrupt_rows.saturating_add(page.corrupt_rows);
+                    if let Some(due) = page.oldest_due_at {
+                        pass_oldest_waiting =
+                            Some(pass_oldest_waiting.map_or(due, |old| old.min(due)));
+                    }
                 }
                 for (storage_key, event) in page.events {
                     if !partition_still_held(&stop, &heartbeat, stop_after) {
@@ -715,6 +756,10 @@ async fn run_partition_worker<E, T, H>(
                             Ok(()) => finished_in_pass = true,
                             Err(error) => {
                                 pass_had_failure = true;
+                                pass_oldest_waiting = Some(
+                                    pass_oldest_waiting
+                                        .map_or(event.due_at, |old| old.min(event.due_at)),
+                                );
                                 log::error!(
                                     "Failed to acknowledge queue event {} at {}: {}",
                                     event.id,
@@ -728,13 +773,22 @@ async fn run_partition_worker<E, T, H>(
                         }
                         None => {
                             pass_had_failure = true;
+                            pass_oldest_waiting = Some(
+                                pass_oldest_waiting
+                                    .map_or(event.due_at, |old| old.min(event.due_at)),
+                            );
                         }
                     }
                 }
-                if cursor.is_none() && !pass_had_failure && pass_corrupt_rows == 0 {
-                    if let Some(metrics) = &config.metrics {
-                        metrics.record(partition, None, 0);
+                if cursor.is_none() {
+                    if !pass_had_failure && pass_corrupt_rows == 0 {
+                        if let Some(metrics) = &config.metrics {
+                            metrics.record(partition, None, 0);
+                        }
                     }
+                    let anchor =
+                        pass_oldest_waiting.unwrap_or_else(|| Utc::now().timestamp_millis());
+                    next_pass_from_due_at = anchor.saturating_sub(RETRY_LOOKBACK_MILLIS);
                 }
                 if cursor.is_some() || std::mem::take(&mut finished_in_pass) {
                     continue;
@@ -746,9 +800,14 @@ async fn run_partition_worker<E, T, H>(
                     .min(base_interval)
                 })
             }
-            Err(_) => {
+            Err(error) => {
                 pass_had_failure = true;
+                log::error!(
+                    "Queue pull failed for partition {partition} on {}: {error}",
+                    config.node_id
+                );
                 if let Some(metrics) = &config.metrics {
+                    metrics.record_pull_failure(partition);
                     metrics.clear(partition);
                 }
                 base_interval

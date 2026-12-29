@@ -63,7 +63,7 @@ impl<E: TitoEngine> Queue<E> {
     pub(crate) fn pending_key(
         &self,
         partition: u32,
-        timestamp: i64,
+        due_at: i64,
         enqueue_version: u64,
         event_id: &str,
     ) -> String {
@@ -71,7 +71,7 @@ impl<E: TitoEngine> Queue<E> {
             "{}:pending:{:0pwidth$}:{}:{:0vwidth$}:{}",
             self.config.name(),
             partition,
-            encode_index_integer(timestamp),
+            encode_index_integer(due_at),
             enqueue_version,
             event_id,
             pwidth = PARTITION_DIGITS,
@@ -79,12 +79,12 @@ impl<E: TitoEngine> Queue<E> {
         )
     }
 
-    fn pending_partition_start(&self, partition: u32, timestamp: i64) -> Vec<u8> {
+    fn pending_partition_start(&self, partition: u32, due_at: i64) -> Vec<u8> {
         format!(
             "{}:pending:{:0pwidth$}:{}",
             self.config.name(),
             partition,
-            encode_index_integer(timestamp),
+            encode_index_integer(due_at),
             pwidth = PARTITION_DIGITS,
         )
         .into_bytes()
@@ -103,36 +103,36 @@ impl<E: TitoEngine> Queue<E> {
         );
         let suffix = storage_key.strip_prefix(&prefix)?;
         let mut fields = suffix.splitn(3, ':');
-        let timestamp = fields.next()?;
+        let due_at = fields.next()?;
         let enqueue_version = fields.next()?;
         fields.next()?;
 
-        if timestamp.len() != KEY_NUMBER_DIGITS
+        if due_at.len() != KEY_NUMBER_DIGITS
             || enqueue_version.len() != KEY_NUMBER_DIGITS
-            || !timestamp.bytes().all(|byte| byte.is_ascii_digit())
+            || !due_at.bytes().all(|byte| byte.is_ascii_digit())
             || !enqueue_version.bytes().all(|byte| byte.is_ascii_digit())
         {
             return None;
         }
 
-        Some((timestamp, enqueue_version.parse().ok()?))
+        Some((due_at, enqueue_version.parse().ok()?))
     }
 
-    fn pending_key_timestamp(&self, storage_key: &[u8], partition: u32) -> Option<i64> {
+    fn pending_key_due_at(&self, storage_key: &[u8], partition: u32) -> Option<i64> {
         let prefix = format!(
             "{}:pending:{partition:0width$}:",
             self.config.name(),
             width = PARTITION_DIGITS
         );
         let suffix = storage_key.strip_prefix(prefix.as_bytes())?;
-        let ts_bytes = suffix.get(..KEY_NUMBER_DIGITS)?;
-        let ts_str = std::str::from_utf8(ts_bytes).ok()?;
-        decode_index_integer(ts_str)
+        let due_bytes = suffix.get(..KEY_NUMBER_DIGITS)?;
+        let due_str = std::str::from_utf8(due_bytes).ok()?;
+        decode_index_integer(due_str)
     }
 
-    fn pending_timestamp_bucket_end(&self, partition: u32, timestamp: &str) -> Vec<u8> {
+    fn pending_due_bucket_end(&self, partition: u32, due_at: &str) -> Vec<u8> {
         let prefix = format!(
-            "{}:pending:{partition:0width$}:{timestamp}:",
+            "{}:pending:{partition:0width$}:{due_at}:",
             self.config.name(),
             width = PARTITION_DIGITS
         );
@@ -309,7 +309,7 @@ impl<E: TitoEngine> Queue<E> {
         }
         let partition = self.partition_for_key(&event.key);
         let pending_key =
-            self.pending_key(partition, event.timestamp, tx.start_version(), &event.id);
+            self.pending_key(partition, event.due_at, tx.start_version(), &event.id);
 
         let bytes = Self::serialize_new_event(&event)?;
 
@@ -351,7 +351,7 @@ impl<E: TitoEngine> Queue<E> {
         Ok(keys
             .first()
             .and_then(|key| self.pending_key_generation(key, partition))
-            .and_then(|(timestamp, _)| decode_index_integer(timestamp)))
+            .and_then(|(due_at, _)| decode_index_integer(due_at)))
     }
 
     pub async fn pull<T: DeserializeOwned + Clone + Send + Sync + 'static>(
@@ -359,6 +359,16 @@ impl<E: TitoEngine> Queue<E> {
         partition: u32,
         cursor: Option<QueuePullCursor>,
         limit: u32,
+    ) -> Result<QueuePullPage<T>, TitoError> {
+        self.pull_from(partition, cursor, limit, i64::MIN).await
+    }
+
+    pub(crate) async fn pull_from<T: DeserializeOwned + Clone + Send + Sync + 'static>(
+        &self,
+        partition: u32,
+        cursor: Option<QueuePullCursor>,
+        limit: u32,
+        from_due_at: i64,
     ) -> Result<QueuePullPage<T>, TitoError> {
         let prefix = format!(
             "{}:pending:{partition:0width$}:",
@@ -391,8 +401,8 @@ impl<E: TitoEngine> Queue<E> {
                     })
                     .unwrap_or_else(|| {
                         (
-                            self.pending_partition_start(partition, i64::MIN),
-                            self.pending_timestamp_bucket_end(partition, &encode_index_integer(now)),
+                            self.pending_partition_start(partition, from_due_at.min(now)),
+                            self.pending_due_bucket_end(partition, &encode_index_integer(now)),
                             tx.start_version(),
                         )
                     });
@@ -433,18 +443,18 @@ impl<E: TitoEngine> Queue<E> {
 
                     let key_gen = self.pending_key_generation(&storage_key, partition);
                     let key_due_at = key_gen
-                        .and_then(|(ts, _)| decode_index_integer(ts))
-                        .or_else(|| self.pending_key_timestamp(&storage_key, partition));
+                        .and_then(|(due, _)| decode_index_integer(due))
+                        .or_else(|| self.pending_key_due_at(&storage_key, partition));
 
-                    if storage_key >= cycle_end || key_due_at.is_some_and(|ts| ts > now) {
+                    if storage_key >= cycle_end || key_due_at.is_some_and(|due| due > now) {
                         next_due_at = key_due_at;
                         stopped_at_future = true;
                         break;
                     }
 
-                    if let Some((timestamp, enqueue_version)) = key_gen {
+                    if let Some((due_at, enqueue_version)) = key_gen {
                         if enqueue_version >= enqueue_horizon {
-                            next_start = self.pending_timestamp_bucket_end(partition, timestamp);
+                            next_start = self.pending_due_bucket_end(partition, due_at);
                             continue;
                         }
                     }
@@ -461,7 +471,7 @@ impl<E: TitoEngine> Queue<E> {
                                 error
                             );
                             corrupt_rows += 1;
-                            if let Some(due_at) = key_due_at.filter(|ts| *ts <= now) {
+                            if let Some(due_at) = key_due_at.filter(|due| *due <= now) {
                                 oldest_due_at =
                                     Some(oldest_due_at.map_or(due_at, |old| old.min(due_at)));
                             }
@@ -469,7 +479,7 @@ impl<E: TitoEngine> Queue<E> {
                         }
                     };
 
-                    if event.timestamp <= now {
+                    if event.due_at <= now {
                         let key = match String::from_utf8(storage_key) {
                             Ok(key) => key,
                             Err(error) => {
@@ -478,7 +488,7 @@ impl<E: TitoEngine> Queue<E> {
                                     error
                                 );
                                 corrupt_rows += 1;
-                                if let Some(due_at) = key_due_at.filter(|ts| *ts <= now) {
+                                if let Some(due_at) = key_due_at.filter(|due| *due <= now) {
                                     oldest_due_at =
                                         Some(oldest_due_at.map_or(due_at, |old| old.min(due_at)));
                                 }
@@ -486,7 +496,7 @@ impl<E: TitoEngine> Queue<E> {
                             }
                         };
                         oldest_due_at = Some(
-                            oldest_due_at.map_or(event.timestamp, |old| old.min(event.timestamp)),
+                            oldest_due_at.map_or(event.due_at, |old| old.min(event.due_at)),
                         );
                         events.push((key, event));
                     }
@@ -577,7 +587,7 @@ impl<E: TitoEngine> Queue<E> {
         let matches = self
             .pending_key_generation(storage_key.as_bytes(), partition)
             .is_some_and(|(_, version)| {
-                self.pending_key(partition, event.timestamp, version, &event.id) == storage_key
+                self.pending_key(partition, event.due_at, version, &event.id) == storage_key
             });
         if !matches {
             return Err(TitoError::DeserializationFailed(
@@ -585,8 +595,6 @@ impl<E: TitoEngine> Queue<E> {
             ));
         }
 
-        // Model fences do not cover queue rows. Preserve the exact bytes and enqueue
-        // version while making this key part of the transaction's write set.
         tx.put(storage_key.as_bytes(), bytes).await?;
         event.pending_key = Some(storage_key.to_owned());
         Ok(Some(event))
@@ -952,7 +960,7 @@ mod tests {
                             async move {
                                 assert!(queue.ack_in_tx(&event, &tx).await?);
                                 let mut next = event.clone();
-                                next.timestamp = now + 60_000;
+                                next.due_at = now + 60_000;
                                 next.pending_key = None;
                                 queue.publish_in_tx(next, &tx).await
                             }
@@ -969,7 +977,7 @@ mod tests {
                             async move {
                                 assert!(queue.ack_in_tx(&event, &tx).await?);
                                 let mut next = event.clone();
-                                next.timestamp = now + 60_000;
+                                next.due_at = now + 60_000;
                                 next.payload = payload("advanced");
                                 next.pending_key = None;
                                 queue.publish_in_tx(next, &tx).await
@@ -993,6 +1001,10 @@ mod tests {
                 .collect::<BTreeSet<_>>(),
             BTreeSet::from(["advanced".to_string(), "reschedule".to_string()])
         );
+        for (_, event) in &remaining.events {
+            assert_eq!(event.due_at, now + 60_000);
+            assert_eq!(event.first_due_at, now - 1_000);
+        }
         let mut expected = remaining
             .events
             .iter()
@@ -1066,15 +1078,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pull_reaches_event_timestamps_with_fewer_decimal_digits_than_now() {
+    async fn pull_reaches_event_due_times_with_fewer_decimal_digits_than_now() {
         let queue = test_queue().await;
-        let old_timestamp = 999_999_999;
+        let old_due_at = 999_999_999;
 
         queue
             .publish(QueueEvent::new(
                 "entry:old-due",
                 payload("old-due"),
-                old_timestamp,
+                old_due_at,
             ))
             .await
             .unwrap();
@@ -1083,7 +1095,8 @@ mod tests {
 
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].1.key, "entry:old-due");
-        assert_eq!(jobs[0].1.timestamp, old_timestamp);
+        assert_eq!(jobs[0].1.due_at, old_due_at);
+        assert_eq!(jobs[0].1.first_due_at, old_due_at);
     }
 
     #[tokio::test]
@@ -1262,7 +1275,7 @@ mod tests {
                 async move {
                     assert!(queue.ack_in_tx(&target_event, &tx).await?);
                     let mut next = target_event.clone();
-                    next.timestamp = 60_000;
+                    next.due_at = 60_000;
                     next.pending_key = None;
                     queue.publish_in_tx(next, &tx).await
                 }
@@ -1274,10 +1287,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(pending.events.len(), 34);
-        assert!(pending
-            .events
-            .iter()
-            .any(|(_, event)| event.id == rows[1].1.id && event.timestamp == 60_000));
+        assert!(pending.events.iter().any(|(_, event)| event.id
+            == rows[1].1.id
+            && event.due_at == 60_000
+            && event.first_due_at == 0));
         for (storage_key, _) in &rows[..2] {
             assert!(get_raw(&queue.engine, storage_key).await.is_none());
             assert!(get_raw(
@@ -1354,7 +1367,8 @@ mod tests {
             "payload": {
                 "count": "patient.secret@example.com +38761123456"
             },
-            "timestamp": 1
+            "due_at": 1,
+            "first_due_at": 1
         }))
         .unwrap();
 

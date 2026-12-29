@@ -37,12 +37,14 @@ pub(crate) struct Noted {
     pub(crate) table: String,
     pub(crate) id: String,
     pub(crate) key: String,
+    pub(crate) shared_fence_keys: u16,
     pub(crate) entries: RememberedRecord,
 }
 
 pub(crate) struct Guarded {
     pub(crate) table: String,
     pub(crate) id: String,
+    pub(crate) shared_fence_keys: u16,
 }
 
 pub(crate) struct Found<T> {
