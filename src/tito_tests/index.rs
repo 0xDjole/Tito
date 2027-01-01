@@ -1835,3 +1835,166 @@ async fn tuple_pages_refuse_unbounded_reads_and_malformed_keys_even_in_lookahead
     assert!(unique.descending().tuple_page(&[], &tx).await.is_err());
     tx.rollback().await.unwrap();
 }
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct Backfilled {
+    id: String,
+    group: String,
+    code: String,
+    rank: i64,
+}
+
+impl TitoModelTrait for Backfilled {
+    fn indexes(&self) -> Vec<TitoIndex> {
+        vec![
+            TitoIndex {
+                name: "lib-index-backfilled-by-group",
+                fields: vec![text(&self.group), number(self.rank)],
+                value: TitoIndexValue::Full,
+                unique: false,
+            },
+            TitoIndex {
+                name: "lib-index-backfilled-by-code",
+                fields: vec![text(&self.code)],
+                value: TitoIndexValue::KeysOnly,
+                unique: true,
+            },
+        ]
+    }
+
+    fn table() -> String {
+        "lib-index-backfilled".to_string()
+    }
+
+    fn id(&self) -> String {
+        self.id.clone()
+    }
+}
+
+#[tokio::test]
+async fn backfill_index_adds_missing_entries_with_checkpoint_without_clearing_live_entries() {
+    let engine = native_engine().await;
+    let model = engine.clone().model::<Backfilled>();
+    let group = fresh_scope();
+    let records = (0..5)
+        .map(|i| Backfilled {
+            id: format!("bf-{i:02}-{}", fresh_scope()),
+            group: group.clone(),
+            code: format!("code-{group}-{i}"),
+            rank: i as i64,
+        })
+        .collect::<Vec<_>>();
+
+    create(&model, &records).await.unwrap();
+
+    let bf_group_key = |r: &Backfilled| {
+        format!(
+            "index:lib-index-backfilled-by-group:{}:{}:{}:",
+            r.group,
+            encode_index_integer(r.rank),
+            r.id
+        )
+    };
+    let bf_code_key = |r: &Backfilled| format!("index:lib-index-backfilled-by-code:{}:", r.code);
+
+    // Delete 3 of the non-unique entries and 2 of the unique entries, and also place a sentinel
+    // entry under the live index prefix to prove backfill_index never clears live entries upfront.
+    let sentinel_key = format!("index:lib-index-backfilled-by-group:{group}:sentinel:");
+    put_raw(&engine, &sentinel_key, b"\"sentinel\"".to_vec()).await;
+    delete_raw(
+        &engine,
+        vec![
+            bf_group_key(&records[1]),
+            bf_group_key(&records[3]),
+            bf_group_key(&records[4]),
+            bf_code_key(&records[0]),
+            bf_code_key(&records[4]),
+        ],
+    )
+    .await;
+
+    // Modify one remaining index value slightly to verify existing live entries are NOT overwritten.
+    put_raw(&engine, &bf_group_key(&records[0]), b"\"preserved\"".to_vec()).await;
+
+    // Backfill page-by-page across separate transactions from a checkpoint cursor.
+    let mut cursor = None;
+    let mut pages = 0usize;
+    loop {
+        let next = engine
+            .transaction(|tx| {
+                let model = model.clone();
+                let cursor = cursor.clone();
+                async move {
+                    model
+                        .backfill_index_page("lib-index-backfilled-by-group", cursor, &tx)
+                        .await
+                }
+            })
+            .await
+            .unwrap();
+        pages += 1;
+        cursor = next;
+        if cursor.is_none() {
+            break;
+        }
+        assert!(pages < 20, "backfill cursor failed to advance");
+    }
+
+    assert_eq!(
+        get_raw(&engine, &sentinel_key).await,
+        Some(b"\"sentinel\"".to_vec()),
+        "backfill must not clear existing entries upfront"
+    );
+    assert_eq!(
+        get_raw(&engine, &bf_group_key(&records[0])).await,
+        Some(b"\"preserved\"".to_vec()),
+        "backfill must only write missing entries"
+    );
+    for r in &records[1..] {
+        let stored = get_raw(&engine, &format!("table:lib-index-backfilled:{}", r.id))
+            .await
+            .unwrap();
+        assert_eq!(get_raw(&engine, &bf_group_key(r)).await, Some(stored));
+    }
+
+    // Resume from an explicit cursor midway through the table for unique index.
+    let mid_cursor = crate::base::encode_cursor(
+        format!("table:lib-index-backfilled:{}", records[2].id).as_bytes(),
+    );
+    model
+        .backfill_index("lib-index-backfilled-by-code", Some(mid_cursor))
+        .await
+        .unwrap();
+    // record[4] is after mid_cursor -> backfilled; record[0] is before mid_cursor -> still missing.
+    assert!(get_raw(&engine, &bf_code_key(&records[4])).await.is_some());
+    assert_eq!(get_raw(&engine, &bf_code_key(&records[0])).await, None);
+
+    // Full backfill restores record[0] cleanly too.
+    model
+        .backfill_index("lib-index-backfilled-by-code", None)
+        .await
+        .unwrap();
+    assert!(get_raw(&engine, &bf_code_key(&records[0])).await.is_some());
+
+    // Conflicting unique claim on raw table returns UniqueViolation.
+    let dup = Backfilled {
+        id: format!("bf-dup-{}", fresh_scope()),
+        group: group.clone(),
+        code: records[1].code.clone(),
+        rank: 99,
+    };
+    put_raw(
+        &engine,
+        &format!("table:lib-index-backfilled:{}", dup.id),
+        serde_json::to_vec(&dup).unwrap(),
+    )
+    .await;
+    let err = model
+        .backfill_index("lib-index-backfilled-by-code", None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, TitoError::UniqueViolation { .. }),
+        "expected UniqueViolation, got {err:?}"
+    );
+}

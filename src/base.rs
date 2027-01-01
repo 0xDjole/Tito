@@ -574,4 +574,107 @@ impl<T: TitoModelConstraints> TitoModel<TiKVBackend, T> {
         let more = done < count || count == REBUILD_PAGE_RECORDS as usize;
         Ok(if more { last } else { None })
     }
+
+    /// Backfills one page of `index` starting after `cursor` without clearing existing live
+    /// entries, returning the next checkpoint cursor (`None` when complete).
+    pub async fn backfill_index_page(
+        &self,
+        index: &'static str,
+        cursor: Option<String>,
+        tx: &TiKVTransaction,
+    ) -> Result<Option<String>, TitoError> {
+        index::validate_name(index)?;
+        let (first, end) = storage_range::<T>()?;
+        let start = match cursor {
+            Some(cursor) => {
+                let last = decode_cursor(&cursor)?;
+                check_cursor(&last, &first, &end)?;
+                key_after_bytes(&last)
+            }
+            None => first.clone(),
+        };
+        let rows = tx.scan(start..end, REBUILD_PAGE_RECORDS).await?;
+        let count = rows.len();
+        let mut done = 0;
+        let mut bytes = 0_usize;
+        let mut last = None;
+        let mut writes = Vec::new();
+        for (key, value) in rows {
+            let id = scanned_id(&first, &key)?;
+            let record = stored_record::<T>(&record_key::<T>(&id), &id, &value)?;
+            let json = record_json(&record)?;
+            let record_bytes = json_bytes(&json)?;
+            for entry in index::entries(&record)? {
+                if entry.name != index {
+                    continue;
+                }
+                let copy = index::entry_bytes(&entry, &id, &json, &record_bytes)?;
+                bytes = bytes
+                    .saturating_add(entry.key.len())
+                    .saturating_add(copy.len());
+                writes.push((record.id(), entry, copy));
+            }
+            done += 1;
+            last = Some(key);
+            if bytes >= REBUILD_PAGE_BYTES {
+                break;
+            }
+        }
+        let keys = writes
+            .iter()
+            .map(|(_, entry, _)| entry.key.clone())
+            .collect::<Vec<_>>();
+        let existing = if keys.is_empty() {
+            HashMap::new()
+        } else {
+            tx.get_keys(keys, Sealed)
+                .await?
+                .into_iter()
+                .collect::<HashMap<_, _>>()
+        };
+        for (id, entry, copy) in writes {
+            match existing.get(entry.key.as_bytes()) {
+                Some(holder) if entry.unique => {
+                    if index::unique_holder::<T>(&entry.key, holder)? != id {
+                        return Err(unique_violation::<T>(&entry));
+                    }
+                }
+                Some(_) => {}
+                None if entry.unique => {
+                    let taken = unique_violation::<T>(&entry);
+                    tx.insert(entry.key.into_bytes(), copy, taken).await?;
+                }
+                None => {
+                    tx.put(&entry.key, &copy).await?;
+                }
+            }
+        }
+        let more = done < count || count == REBUILD_PAGE_RECORDS as usize;
+        Ok(if more {
+            last.map(|key| encode_cursor(&key))
+        } else {
+            None
+        })
+    }
+
+    pub async fn backfill_index(
+        &self,
+        index: &'static str,
+        mut cursor: Option<String>,
+    ) -> Result<(), TitoError> {
+        index::validate_name(index)?;
+        loop {
+            let next = self
+                .engine
+                .transaction(|tx| {
+                    let cursor = cursor.clone();
+                    async move { self.backfill_index_page(index, cursor, &tx).await }
+                })
+                .await?;
+            match next {
+                Some(next) => cursor = Some(next),
+                None => return Ok(()),
+            }
+        }
+    }
 }

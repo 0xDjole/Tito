@@ -1,3 +1,3 @@
 pub mod tikv;
 
-pub use tikv::TiKV;
+pub use tikv::{TiKV, TiKVConfig};

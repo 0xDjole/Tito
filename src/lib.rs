@@ -1,5 +1,5 @@
 mod connect;
-pub use connect::TiKV;
+pub use connect::{TiKV, TiKVConfig};
 
 pub mod backend;
 pub mod types;
@@ -39,8 +39,9 @@ pub use types::{
 pub use queue::{
     queue_partition_for_key, run_cluster_worker, run_resumable_cluster_worker,
     ClusterPartitionAssignment, ClusterPartitions, ClusterWorkerConfig, ClusterWorkerNode,
-    PartitionQueueMetrics, Queue, QueueAck, QueueConfig, QueueEvent, QueueHandlerResult,
-    QueueOwner, QueueScanPage, MAX_QUEUE_EVENT_BYTES, MAX_QUEUE_OWNER_COMPONENT_BYTES,
+    PartitionQueueMetrics, Queue, QueueAck, QueueConfig, QueueCorruptRow, QueueEvent,
+    QueueHandlerResult, QueueOwner, QueueScanPage, QueueVerifyPage, MAX_QUEUE_EVENT_BYTES,
+    MAX_QUEUE_OWNER_COMPONENT_BYTES,
 };
 
 pub use utils::prefix_end;

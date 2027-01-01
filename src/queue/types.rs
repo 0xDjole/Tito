@@ -66,6 +66,19 @@ pub struct QueueScanPage<T> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueCorruptRow {
+    pub storage_key: String,
+    pub error: TitoError,
+}
+
+#[derive(Debug, Clone)]
+pub struct QueueVerifyPage<T> {
+    pub events: Vec<(String, QueueEvent<T>)>,
+    pub corrupt: Vec<QueueCorruptRow>,
+    pub next_cursor: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueuePullCursor {
     pub(crate) next_start: Vec<u8>,
     pub(crate) cycle_end: Vec<u8>,

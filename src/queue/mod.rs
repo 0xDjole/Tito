@@ -14,8 +14,9 @@ pub use cluster::{
 };
 pub use partition::queue_partition_for_key;
 pub use types::{
-    QueueAck, QueueConfig, QueueEvent, QueueHandlerResult, QueueOwner, QueuePullCursor,
-    QueuePullPage, QueueScanPage, MAX_QUEUE_OWNER_COMPONENT_BYTES,
+    QueueAck, QueueConfig, QueueCorruptRow, QueueEvent, QueueHandlerResult, QueueOwner,
+    QueuePullCursor, QueuePullPage, QueueScanPage, QueueVerifyPage,
+    MAX_QUEUE_OWNER_COMPONENT_BYTES,
 };
 
 use std::collections::HashMap;
@@ -56,7 +57,7 @@ impl<E: TitoEngine> Queue<E> {
         Self { engine, config }
     }
 
-    fn partition_for_key(&self, key: &str) -> u32 {
+    pub(crate) fn partition_for_key(&self, key: &str) -> u32 {
         queue_partition_for_key(key, self.config.partition_count)
     }
 
@@ -714,6 +715,70 @@ impl<E: TitoEngine> Queue<E> {
 
                     Ok::<_, TitoError>(QueueScanPage {
                         events,
+                        next_cursor,
+                    })
+                }
+            })
+            .await
+    }
+
+    pub async fn verify_pending_page<T: DeserializeOwned + Clone + Send + Sync + 'static>(
+        &self,
+        cursor: Option<Vec<u8>>,
+        limit: u32,
+    ) -> Result<QueueVerifyPage<T>, TitoError> {
+        let prefix = self.pending_prefix();
+        Self::validate_scan_cursor(&prefix, cursor.as_deref())?;
+        let limit = limit.max(1);
+
+        self.engine
+            .transaction(|tx| {
+                let cursor = cursor.clone();
+                async move {
+                    let start = cursor.unwrap_or_else(|| prefix.as_bytes().to_vec());
+                    let entries =
+                        Self::scan_queue_entries(&tx, start, Self::prefix_end(&prefix), limit)
+                            .await
+                            .map_err(|e| TitoError::QueryFailed(format!("Scan queue: {}", e)))?;
+
+                    let next_cursor = if entries.len() == limit as usize {
+                        entries.last().map(|(key, _)| {
+                            let mut cursor = key.clone();
+                            cursor.push(0);
+                            cursor
+                        })
+                    } else {
+                        None
+                    };
+
+                    let mut events = Vec::new();
+                    let mut corrupt = Vec::new();
+                    for (storage_key, value) in entries {
+                        let key = match String::from_utf8(storage_key) {
+                            Ok(key) => key,
+                            Err(err) => {
+                                corrupt.push(QueueCorruptRow {
+                                    storage_key: String::from_utf8_lossy(err.as_bytes())
+                                        .into_owned(),
+                                    error: TitoError::DeserializationFailed(
+                                        "Invalid queue key".to_string(),
+                                    ),
+                                });
+                                continue;
+                            }
+                        };
+                        match Self::read_event_from_value::<T>(&value) {
+                            Ok(event) => events.push((key, event)),
+                            Err(error) => corrupt.push(QueueCorruptRow {
+                                storage_key: key,
+                                error,
+                            }),
+                        }
+                    }
+
+                    Ok::<_, TitoError>(QueueVerifyPage {
+                        events,
+                        corrupt,
                         next_cursor,
                     })
                 }
@@ -1440,5 +1505,71 @@ mod tests {
         );
         assert!(get_raw(&queue.engine, &missing).await.is_some());
         assert!(get_raw(&queue.engine, &outside).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn verify_pending_page_notes_all_corrupt_rows_and_continues_across_pages() {
+        let queue = test_queue().await;
+        let bad_json_1 = queue.pending_key(0, 100, 0, "bad-json-1");
+        let bad_json_2 = queue.pending_key(0, 300, 0, "bad-json-2");
+        let mut bad_utf8_key = queue.pending_key(0, 200, 0, "bad-utf8-").into_bytes();
+        bad_utf8_key.push(0xff);
+
+        put_raw(&queue.engine, &bad_json_1, b"not-json-1".to_vec()).await;
+        put_raw(&queue.engine, &bad_json_2, b"{bad-json-2".to_vec()).await;
+        queue
+            .engine
+            .transaction(|tx| {
+                let bad_utf8_key = bad_utf8_key.clone();
+                async move { tx.put(&bad_utf8_key, b"\"irrelevant\"").await }
+            })
+            .await
+            .unwrap();
+
+        queue
+            .publish(QueueEvent::new(
+                "verify-valid-1",
+                Payload { name: "ok-1".to_string() },
+                150,
+            ))
+            .await
+            .unwrap();
+        queue
+            .publish(QueueEvent::new(
+                "verify-valid-2",
+                Payload { name: "ok-2".to_string() },
+                250,
+            ))
+            .await
+            .unwrap();
+
+        let mut cursor = None;
+        let mut valid_names = Vec::new();
+        let mut corrupt_keys = Vec::new();
+        let mut pages = 0usize;
+        loop {
+            let page = queue
+                .verify_pending_page::<Payload>(cursor, 2)
+                .await
+                .unwrap();
+            pages += 1;
+            valid_names.extend(page.events.into_iter().map(|(_, ev)| ev.payload.name));
+            corrupt_keys.extend(page.corrupt.into_iter().map(|row| row.storage_key));
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+            assert!(pages < 10, "verify_pending_page cursor did not finish");
+        }
+
+        assert_eq!(pages, 3);
+        valid_names.sort();
+        assert_eq!(valid_names, vec!["ok-1".to_string(), "ok-2".to_string()]);
+        assert_eq!(corrupt_keys.len(), 3);
+        assert!(corrupt_keys.contains(&bad_json_1));
+        assert!(corrupt_keys.contains(&bad_json_2));
+        assert!(corrupt_keys
+            .iter()
+            .any(|k| k.contains("bad-utf8-")));
     }
 }

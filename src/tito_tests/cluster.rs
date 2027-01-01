@@ -167,6 +167,7 @@ async fn put_node(queue: &Queue<TiKVBackend>, node_id: &str, heartbeat_at: i64) 
     let node = ClusterWorkerNode {
         node_id: node_id.to_string(),
         heartbeat_at,
+        leaving: false,
     };
     put_raw(
         &queue.engine,
@@ -1284,4 +1285,123 @@ async fn cluster_worker_skips_outer_ack_on_already_acked_and_reports_corrupt_met
     );
     assert_eq!(metrics.corrupt_rows_snapshot().get(&0).copied(), Some(1));
     stop(stop_tx, worker).await;
+}
+
+#[tokio::test]
+async fn leaving_server_hands_over_idle_partitions_before_slow_in_flight_handler_finishes() {
+    let queue = cluster_queue(2).await;
+    let started_slow = Arc::new(Notify::new());
+    let release_slow = Arc::new(Notify::new());
+    let fast_done = Arc::new(Notify::new());
+    let fast_runner = Arc::new(Mutex::new(None::<&'static str>));
+
+    let make_handler = |node_name: &'static str| {
+        let started_slow = started_slow.clone();
+        let release_slow = release_slow.clone();
+        let fast_done = fast_done.clone();
+        let fast_runner = fast_runner.clone();
+        move |event: QueueEvent<Work>| -> WorkRun {
+            let started_slow = started_slow.clone();
+            let release_slow = release_slow.clone();
+            let fast_done = fast_done.clone();
+            let fast_runner = fast_runner.clone();
+            Box::pin(async move {
+                if event.payload.name == "slow" {
+                    started_slow.notify_one();
+                    release_slow.notified().await;
+                } else if event.payload.name == "fast" {
+                    *fast_runner.lock().unwrap() = Some(node_name);
+                    fast_done.notify_one();
+                }
+                Ok(QueueAck::Ack)
+            })
+        }
+    };
+
+    let mut cfg_a = node_config("node-a");
+    cfg_a.poll_interval = Duration::from_millis(30);
+    let (stop_a, shutdown_a) = broadcast::channel(1);
+    let worker_a = run_cluster_worker(queue.clone(), cfg_a, make_handler("node-a"), shutdown_a).await;
+
+    wait_for_holder(&queue, 0, "node-a").await;
+    wait_for_holder(&queue, 1, "node-a").await;
+
+    let key_for_partition = |target: u32| -> String {
+        (0..10_000)
+            .map(|i| format!("handover-{target}-{i}"))
+            .find(|k| queue.partition_for_key(k) == target)
+            .expect("find key hashing to partition")
+    };
+    let slow_part = 0u32;
+    let idle_part = 1u32;
+    let slow_key = key_for_partition(slow_part);
+    let fast_key = key_for_partition(idle_part);
+
+    queue
+        .publish(work(&slow_key, "slow", now() - 1_000))
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(10), started_slow.notified())
+        .await
+        .expect("node-a started slow handler");
+
+    // Shut down node-a while slow_part is still blocked in-flight, then start node-b.
+    let _ = stop_a.send(());
+    let mut cfg_b = node_config("node-b");
+    cfg_b.poll_interval = Duration::from_millis(30);
+    let (stop_b, shutdown_b) = broadcast::channel(1);
+    let worker_b = run_cluster_worker(queue.clone(), cfg_b, make_handler("node-b"), shutdown_b).await;
+
+    // idle_part must be released and picked up by node-b immediately, before slow_part finishes.
+    wait_for_holder(&queue, idle_part, "node-b").await;
+    assert_eq!(
+        holder_of(&queue, slow_part).await.as_deref(),
+        Some("node-a"),
+        "slow partition must remain held until its in-flight handler completes"
+    );
+
+    queue
+        .publish(work(&fast_key, "fast", now() - 1_000))
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(10), fast_done.notified())
+        .await
+        .expect("node-b ran fast event on handed-over idle partition before slow handler returned");
+    assert_eq!(*fast_runner.lock().unwrap(), Some("node-b"));
+
+    // Release slow handler on node-a and confirm node-a exits and hands over slow_part cleanly.
+    release_slow.notify_one();
+    timeout(Duration::from_secs(10), worker_a)
+        .await
+        .expect("node-a finished shutdown")
+        .expect("worker_a task ok");
+    wait_for_holder(&queue, slow_part, "node-b").await;
+
+    stop(stop_b, worker_b).await;
+}
+
+#[tokio::test]
+async fn partition_queue_metrics_resets_pull_failures_after_successful_read() {
+    let metrics = PartitionQueueMetrics::new();
+    metrics.record(0, Some(1_000), 2);
+    assert_eq!(metrics.oldest_due_snapshot().get(&0).copied(), Some(Some(1_000)));
+    assert_eq!(metrics.corrupt_rows_snapshot().get(&0).copied(), Some(2));
+    assert_eq!(metrics.pull_failures_snapshot().get(&0).copied(), Some(0));
+
+    metrics.record_pull_failure(0);
+    metrics.record_pull_failure(0);
+    assert_eq!(metrics.oldest_due_snapshot().get(&0).copied(), Some(Some(1_000)));
+    assert_eq!(metrics.corrupt_rows_snapshot().get(&0).copied(), Some(2));
+    assert_eq!(metrics.pull_failures_snapshot().get(&0).copied(), Some(2));
+
+    metrics.record_pull_success(0);
+    assert_eq!(metrics.pull_failures_snapshot().get(&0).copied(), Some(0));
+
+    metrics.record_pull_failure(0);
+    assert_eq!(metrics.pull_failures_snapshot().get(&0).copied(), Some(1));
+    metrics.record(0, None, 0);
+    assert_eq!(metrics.pull_failures_snapshot().get(&0).copied(), Some(0));
+
+    metrics.clear_all(0);
+    assert_eq!(metrics.pull_failures_snapshot().get(&0).copied(), None);
 }

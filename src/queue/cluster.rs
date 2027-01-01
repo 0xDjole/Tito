@@ -59,6 +59,14 @@ impl PartitionQueueMetrics {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(partition, corrupt_rows);
+        self.record_pull_success(partition);
+    }
+
+    pub(crate) fn record_pull_success(&self, partition: u32) {
+        self.pull_failures
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(partition, 0);
     }
 
     pub(crate) fn record_pull_failure(&self, partition: u32) {
@@ -76,6 +84,14 @@ impl PartitionQueueMetrics {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&partition);
         self.corrupt_rows
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&partition);
+    }
+
+    pub(crate) fn clear_all(&self, partition: u32) {
+        self.clear(partition);
+        self.pull_failures
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&partition);
@@ -112,10 +128,16 @@ impl ClusterWorkerConfig {
     }
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ClusterWorkerNode {
     pub node_id: String,
     pub heartbeat_at: i64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub leaving: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -254,6 +276,15 @@ impl<E: TitoEngine> Queue<E> {
         &self,
         config: &ClusterWorkerConfig,
     ) -> Result<i64, TitoError> {
+        self.heartbeat_cluster_worker_with_leaving(config, false)
+            .await
+    }
+
+    async fn heartbeat_cluster_worker_with_leaving(
+        &self,
+        config: &ClusterWorkerConfig,
+        leaving: bool,
+    ) -> Result<i64, TitoError> {
         let config = config.clone();
         self.engine
             .transaction(|tx| {
@@ -262,6 +293,7 @@ impl<E: TitoEngine> Queue<E> {
                     let node = ClusterWorkerNode {
                         node_id: config.node_id.clone(),
                         heartbeat_at: tx.start_physical_ms(),
+                        leaving,
                     };
                     Self::put_json(&tx, &self.node_key(&config.node_id), &node).await?;
                     Ok::<_, TitoError>(node.heartbeat_at)
@@ -288,18 +320,25 @@ impl<E: TitoEngine> Queue<E> {
                     let remove_before = now.saturating_sub(duration_millis(config.stale_node_ttl));
                     let nodes = self.read_cluster_nodes(&tx).await?;
                     let stale_nodes = nodes.iter().any(|node| node.heartbeat_at < remove_before);
-                    let mut live_nodes = nodes
+                    let live_nodes = nodes
                         .iter()
                         .filter(|node| node.heartbeat_at > live_after)
                         .cloned()
                         .collect::<Vec<_>>();
-                    live_nodes.sort_by(|a, b| a.node_id.cmp(&b.node_id));
-                    let share =
-                        desired_partition_owners(self.config.partition_count.max(1), &live_nodes)
-                            .into_iter()
-                            .filter(|(_, node_id)| *node_id == config.node_id)
-                            .map(|(partition, _)| partition)
-                            .collect::<BTreeSet<_>>();
+                    let mut active_nodes = live_nodes
+                        .iter()
+                        .filter(|node| !node.leaving)
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    active_nodes.sort_by(|a, b| a.node_id.cmp(&b.node_id));
+                    let share = desired_partition_owners(
+                        self.config.partition_count.max(1),
+                        &active_nodes,
+                    )
+                    .into_iter()
+                    .filter(|(_, node_id)| *node_id == config.node_id)
+                    .map(|(partition, _)| partition)
+                    .collect::<BTreeSet<_>>();
 
                     let mut fenced = BTreeSet::new();
                     let mut held = Vec::new();
@@ -376,6 +415,43 @@ impl<E: TitoEngine> Queue<E> {
                                         e
                                     ))
                                 })?;
+                        }
+                    }
+                    Ok::<_, TitoError>(())
+                }
+            })
+            .await
+    }
+
+    async fn release_finished_partitions(
+        &self,
+        config: &ClusterWorkerConfig,
+        running_partitions: &BTreeSet<u32>,
+    ) -> Result<(), TitoError> {
+        let config = config.clone();
+        let running_partitions = running_partitions.clone();
+        self.engine
+            .transaction(|tx| {
+                let config = config.clone();
+                let running_partitions = running_partitions.clone();
+                async move {
+                    let node = ClusterWorkerNode {
+                        node_id: config.node_id.clone(),
+                        heartbeat_at: tx.start_physical_ms(),
+                        leaving: true,
+                    };
+                    Self::put_json(&tx, &self.node_key(&config.node_id), &node).await?;
+                    for mut assignment in self.read_cluster_partitions(&tx).await? {
+                        if assignment.owner_node_id.as_deref() == Some(config.node_id.as_str())
+                            && !running_partitions.contains(&assignment.partition)
+                        {
+                            assignment.owner_node_id = None;
+                            Self::put_json(
+                                &tx,
+                                &self.partition_key(assignment.partition),
+                                &assignment,
+                            )
+                            .await?;
                         }
                     }
                     Ok::<_, TitoError>(())
@@ -614,7 +690,93 @@ where
         for worker in workers.values() {
             let _ = worker.stop.send(true);
         }
-        while tasks.join_next().await.is_some() {}
+        while let Some(result) = tasks.try_join_next() {
+            if let Err(error) = result {
+                log::error!(
+                    "A queue partition worker of {} ended abnormally: {error}",
+                    config.node_id
+                );
+            }
+        }
+        workers.retain(|_, worker| !worker.task.is_finished());
+        if !tasks.is_empty() {
+            let running = workers.keys().copied().collect::<BTreeSet<_>>();
+            match timeout(
+                config.lease_ttl,
+                queue.release_finished_partitions(&config, &running),
+            )
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    log::error!(
+                        "Releasing finished partitions failed for {}: {error}",
+                        config.node_id
+                    );
+                }
+                Err(_) => {
+                    log::error!(
+                        "Releasing finished partitions timed out for {}",
+                        config.node_id
+                    );
+                }
+            }
+        }
+        while !tasks.is_empty() {
+            tokio::select! {
+                joined = tasks.join_next() => {
+                    if let Some(Err(error)) = joined {
+                        log::error!(
+                            "A queue partition worker of {} ended abnormally: {error}",
+                            config.node_id
+                        );
+                    }
+                    while let Some(more) = tasks.try_join_next() {
+                        if let Err(error) = more {
+                            log::error!(
+                                "A queue partition worker of {} ended abnormally: {error}",
+                                config.node_id
+                            );
+                        }
+                    }
+                    workers.retain(|_, worker| !worker.task.is_finished());
+                    if !tasks.is_empty() {
+                        let running = workers.keys().copied().collect::<BTreeSet<_>>();
+                        match timeout(
+                            config.lease_ttl,
+                            queue.release_finished_partitions(&config, &running),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => {}
+                            Ok(Err(error)) => {
+                                log::error!(
+                                    "Releasing finished partitions failed for {}: {error}",
+                                    config.node_id
+                                );
+                            }
+                            Err(_) => {
+                                log::error!(
+                                    "Releasing finished partitions timed out for {}",
+                                    config.node_id
+                                );
+                            }
+                        }
+                    }
+                }
+                _ = sleep(config.heartbeat_interval) => {
+                    if let Err(error) = queue
+                        .heartbeat_cluster_worker_with_leaving(&config, true)
+                        .await
+                    {
+                        log::error!(
+                            "Leaving queue heartbeat failed for {}: {error}",
+                            config.node_id
+                        );
+                    }
+                }
+            }
+        }
         match timeout(config.lease_ttl, queue.leave_cluster(&config)).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
@@ -643,7 +805,7 @@ struct PartitionMetricsGuard {
 impl Drop for PartitionMetricsGuard {
     fn drop(&mut self) {
         if let Some(metrics) = &self.metrics {
-            metrics.clear(self.partition);
+            metrics.clear_all(self.partition);
         }
     }
 }
@@ -718,11 +880,16 @@ async fn run_partition_worker<E, T, H>(
                     if let Some(metrics) = &config.metrics {
                         metrics.record(partition, page.oldest_due_at, page.corrupt_rows);
                     }
-                } else if page.corrupt_rows > 0 {
-                    pass_corrupt_rows = pass_corrupt_rows.saturating_add(page.corrupt_rows);
-                    if let Some(due) = page.oldest_due_at {
-                        pass_oldest_waiting =
-                            Some(pass_oldest_waiting.map_or(due, |old| old.min(due)));
+                } else {
+                    if let Some(metrics) = &config.metrics {
+                        metrics.record_pull_success(partition);
+                    }
+                    if page.corrupt_rows > 0 {
+                        pass_corrupt_rows = pass_corrupt_rows.saturating_add(page.corrupt_rows);
+                        if let Some(due) = page.oldest_due_at {
+                            pass_oldest_waiting =
+                                Some(pass_oldest_waiting.map_or(due, |old| old.min(due)));
+                        }
                     }
                 }
                 for (storage_key, event) in page.events {

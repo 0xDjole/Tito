@@ -23,6 +23,8 @@ use tikv_client::{
 use tokio::time::sleep;
 
 pub(crate) const MAX_TRANSACTION_RETRIES: u32 = 10;
+const DEFAULT_INITIAL_RETRY_DELAY: Duration = Duration::from_millis(50);
+const MAX_RETRY_DELAY: Duration = Duration::from_millis(2_000);
 const MAX_READ_LOCK_RESOLUTION_ATTEMPTS: u32 = 8;
 const READ_LOCK_RESOLUTION_BACKOFF: Duration = Duration::from_millis(25);
 const TIMESTAMP_PATIENCE: Duration = Duration::from_secs(10);
@@ -116,11 +118,45 @@ fn contains_undetermined_error(error: &tikv_client::Error) -> bool {
     }
 }
 
-fn contains_grpc_error(error: &tikv_client::Error) -> bool {
+fn proves_not_committed(error: &tikv_client::Error) -> bool {
     match error {
-        tikv_client::Error::Grpc(_) | tikv_client::Error::GrpcAPI(_) => true,
-        tikv_client::Error::MultipleKeyErrors(errors)
-        | tikv_client::Error::ExtractedErrors(errors) => errors.iter().any(contains_grpc_error),
+        tikv_client::Error::DuplicateKeyInsertion
+        | tikv_client::Error::OnePcFailure
+        | tikv_client::Error::ResolveLockError(_)
+        | tikv_client::Error::TxnNotFound(_) => true,
+        tikv_client::Error::KeyError(key_error) => {
+            key_error.already_exist.is_some()
+                || key_error.conflict.is_some()
+                || key_error.deadlock.is_some()
+                || key_error.assertion_failed.is_some()
+                || key_error.commit_ts_too_large.is_some()
+                || key_error.txn_not_found.is_some()
+                || key_error.locked.is_some()
+                || !key_error.abort.is_empty()
+        }
+        tikv_client::Error::ExtractedErrors(errors)
+        | tikv_client::Error::MultipleKeyErrors(errors) => {
+            !errors.is_empty() && errors.iter().all(proves_not_committed)
+        }
+        _ => false,
+    }
+}
+
+fn proves_rolled_back_on_recommit(error: &tikv_client::Error) -> bool {
+    match error {
+        tikv_client::Error::TxnNotFound(_) | tikv_client::Error::ResolveLockError(_) => true,
+        tikv_client::Error::KeyError(key_error) => {
+            key_error.conflict.is_some()
+                || key_error.deadlock.is_some()
+                || key_error.txn_not_found.is_some()
+                || key_error.locked.is_some()
+                || !key_error.abort.is_empty()
+                || !key_error.retryable.is_empty()
+        }
+        tikv_client::Error::ExtractedErrors(errors)
+        | tikv_client::Error::MultipleKeyErrors(errors) => {
+            !errors.is_empty() && errors.iter().all(proves_rolled_back_on_recommit)
+        }
         _ => false,
     }
 }
@@ -217,12 +253,22 @@ enum CommitFailureAction {
     Return,
 }
 
-fn commit_failure_action(error: &TitoError, retries: u32) -> CommitFailureAction {
-    if error.is_retryable() && retries < MAX_TRANSACTION_RETRIES {
+fn commit_failure_action(error: &TitoError, retries: u32, max_retries: u32) -> CommitFailureAction {
+    if error.is_retryable() && retries < max_retries {
         CommitFailureAction::Retry
     } else {
         CommitFailureAction::Return
     }
+}
+
+fn retry_backoff_delay(base_delay_ms: u64) -> Duration {
+    let half = base_delay_ms / 2;
+    let jitter = if half > 0 {
+        rand::thread_rng().gen_range(0..half)
+    } else {
+        0
+    };
+    Duration::from_millis(base_delay_ms.saturating_add(jitter))
 }
 
 fn gc_safepoint(mut current: Timestamp, retention: Duration) -> Timestamp {
@@ -232,10 +278,61 @@ fn gc_safepoint(mut current: Timestamp, retention: Duration) -> Timestamp {
     current
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TiKVConfig {
+    pub max_transaction_retries: u32,
+    pub initial_retry_delay: Duration,
+}
+
+impl Default for TiKVConfig {
+    fn default() -> Self {
+        Self {
+            max_transaction_retries: MAX_TRANSACTION_RETRIES,
+            initial_retry_delay: DEFAULT_INITIAL_RETRY_DELAY,
+        }
+    }
+}
+
+impl TiKVConfig {
+    pub fn with_max_transaction_retries(mut self, max_transaction_retries: u32) -> Self {
+        self.max_transaction_retries = max_transaction_retries;
+        self
+    }
+
+    pub fn with_initial_retry_delay(mut self, initial_retry_delay: Duration) -> Self {
+        self.initial_retry_delay = initial_retry_delay;
+        self
+    }
+}
+
 #[derive(Clone)]
 pub struct TiKVBackend {
     pub client: Arc<TransactionClient>,
     pub active_transactions: Arc<Mutex<HashMap<String, TiKVTransaction>>>,
+    config: TiKVConfig,
+}
+
+impl TiKVBackend {
+    pub fn config(&self) -> &TiKVConfig {
+        &self.config
+    }
+
+    pub fn with_config(mut self, config: TiKVConfig) -> Self {
+        self.config = config;
+        self
+    }
+
+    pub fn with_retry_config(
+        mut self,
+        max_transaction_retries: u32,
+        initial_retry_delay: Duration,
+    ) -> Self {
+        self.config = TiKVConfig {
+            max_transaction_retries,
+            initial_retry_delay,
+        };
+        self
+    }
 }
 
 struct TransactionRegistration {
@@ -311,6 +408,7 @@ impl TitoEngine for TiKVBackend {
             client: self.client.clone(),
             had_retryable_error: Arc::new(AtomicBool::new(false)),
             commit_started: Arc::new(AtomicBool::new(false)),
+            rolled_back: Arc::new(AtomicBool::new(false)),
             wrote: Arc::new(AtomicBool::new(false)),
             guards: Arc::new(tokio::sync::Mutex::new(Guards::default())),
             records: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -322,6 +420,7 @@ impl TitoEngine for TiKVBackend {
             ))),
             inserts: Arc::new(std::sync::Mutex::new(HashMap::new())),
             refused: Arc::new(std::sync::Mutex::new(None)),
+            read_error: Arc::new(std::sync::Mutex::new(None)),
             start_version,
             shared_fence_pick: rand::random(),
         })
@@ -334,8 +433,12 @@ impl TitoEngine for TiKVBackend {
         T: Send,
         E: From<TitoError> + Send + std::fmt::Debug,
     {
+        let max_retries = self.config.max_transaction_retries;
+        let initial_delay_ms =
+            u64::try_from(self.config.initial_retry_delay.as_millis()).unwrap_or(u64::MAX);
+        let max_delay_ms = initial_delay_ms.max(MAX_RETRY_DELAY.as_millis() as u64);
         let mut retries = 0;
-        let mut base_delay_ms = 50u64;
+        let mut base_delay_ms = initial_delay_ms;
 
         loop {
             let f_clone = f.clone();
@@ -371,12 +474,13 @@ impl TitoEngine for TiKVBackend {
                         }
                         registration.finish().await;
 
-                        if commit_failure_action(&e, retries) == CommitFailureAction::Retry {
+                        if commit_failure_action(&e, retries, max_retries)
+                            == CommitFailureAction::Retry
+                        {
                             retries += 1;
-                            let jitter = rand::thread_rng().gen_range(0..base_delay_ms / 2);
-                            let delay = base_delay_ms + jitter;
-                            sleep(Duration::from_millis(delay)).await;
-                            base_delay_ms = (base_delay_ms * 2).min(2000);
+                            let delay = retry_backoff_delay(base_delay_ms);
+                            sleep(delay).await;
+                            base_delay_ms = base_delay_ms.saturating_mul(2).min(max_delay_ms);
                             continue;
                         }
                         return Err(E::from(e));
@@ -387,12 +491,11 @@ impl TitoEngine for TiKVBackend {
                     let _ = tx.rollback().await;
                     registration.finish().await;
 
-                    if is_retryable && retries < MAX_TRANSACTION_RETRIES {
+                    if is_retryable && retries < max_retries {
                         retries += 1;
-                        let jitter = rand::thread_rng().gen_range(0..base_delay_ms / 2);
-                        let delay = base_delay_ms + jitter;
-                        sleep(Duration::from_millis(delay)).await;
-                        base_delay_ms = (base_delay_ms * 2).min(2000);
+                        let delay = retry_backoff_delay(base_delay_ms);
+                        sleep(delay).await;
+                        base_delay_ms = base_delay_ms.saturating_mul(2).min(max_delay_ms);
                         continue;
                     }
                     return Err(e);
@@ -465,7 +568,10 @@ mod tests {
             &flag,
         );
         assert!(matches!(error, TitoError::Retryable(_)));
-        assert_eq!(commit_failure_action(&error, 0), CommitFailureAction::Retry);
+        assert_eq!(
+            commit_failure_action(&error, 0, MAX_TRANSACTION_RETRIES),
+            CommitFailureAction::Retry
+        );
         let other = classify_tikv_error(
             tikv_client::Error::InternalError {
                 message: "PD gives more TsoResponse than expected".to_string(),
@@ -487,7 +593,10 @@ mod tests {
             &AtomicBool::new(false),
         );
         assert!(matches!(error, TitoError::Retryable(_)));
-        assert_eq!(commit_failure_action(&error, 0), CommitFailureAction::Retry);
+        assert_eq!(
+            commit_failure_action(&error, 0, MAX_TRANSACTION_RETRIES),
+            CommitFailureAction::Retry
+        );
     }
 
     #[test]
@@ -530,7 +639,7 @@ mod tests {
         assert!(!error.is_retryable());
         assert!(!retryable_flag.load(Ordering::Relaxed));
         assert_eq!(
-            commit_failure_action(&error, 0),
+            commit_failure_action(&error, 0, MAX_TRANSACTION_RETRIES),
             CommitFailureAction::Return
         );
     }
@@ -540,17 +649,22 @@ mod tests {
         let retryable = TitoError::Retryable("conflict".to_string());
 
         assert_eq!(
-            commit_failure_action(&retryable, 0),
+            commit_failure_action(&retryable, 0, MAX_TRANSACTION_RETRIES),
             CommitFailureAction::Retry
         );
         assert_eq!(
-            commit_failure_action(&retryable, MAX_TRANSACTION_RETRIES),
+            commit_failure_action(&retryable, MAX_TRANSACTION_RETRIES, MAX_TRANSACTION_RETRIES),
+            CommitFailureAction::Return
+        );
+        assert_eq!(
+            commit_failure_action(&retryable, 2, 2),
             CommitFailureAction::Return
         );
         assert_eq!(
             commit_failure_action(
                 &TitoError::TransactionFailed("determined failure".to_string()),
-                0
+                0,
+                MAX_TRANSACTION_RETRIES,
             ),
             CommitFailureAction::Return
         );
@@ -626,6 +740,7 @@ pub struct TiKVTransaction {
     client: Arc<TransactionClient>,
     pub had_retryable_error: Arc<AtomicBool>,
     commit_started: Arc<AtomicBool>,
+    rolled_back: Arc<AtomicBool>,
     wrote: Arc<AtomicBool>,
     guards: Arc<tokio::sync::Mutex<Guards>>,
     records: Arc<std::sync::Mutex<HashMap<String, RememberedRecord>>>,
@@ -635,6 +750,7 @@ pub struct TiKVTransaction {
     snapshot_cache: Arc<std::sync::Mutex<SnapshotCache>>,
     inserts: Arc<std::sync::Mutex<HashMap<Vec<u8>, TitoError>>>,
     refused: Arc<std::sync::Mutex<Option<TitoError>>>,
+    read_error: Arc<std::sync::Mutex<Option<TitoError>>>,
     start_version: u64,
     shared_fence_pick: u64,
 }
@@ -656,6 +772,39 @@ impl ScanType {
 }
 
 impl TiKVTransaction {
+    fn record_read_error(&self, error: &TitoError) {
+        let mut slot = self
+            .read_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if slot.is_none() {
+            *slot = Some(error.clone());
+        }
+    }
+
+    async fn settle_own_locks(
+        &self,
+        mutated_keys: &BTreeSet<Vec<u8>>,
+    ) -> Result<(), tikv_client::Error> {
+        let began = Timestamp::from_version(self.start_version);
+        for key in mutated_keys {
+            let after = key_after_bytes(key);
+            let locks = self
+                .client
+                .scan_locks(&began, key.clone()..after.clone(), 16)
+                .await?;
+            if locks
+                .iter()
+                .any(|lock| lock.lock_version == self.start_version)
+            {
+                self.client
+                    .cleanup_locks(key.clone()..after, &began, ResolveLocksOptions::default())
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
     pub async fn share(&self, name: &str) {
         note_name(&mut *self.guards.lock().await, name);
     }
@@ -906,11 +1055,13 @@ impl TiKVTransaction {
                 Err(error) => {
                     let owners = missing_lock_owners(&error);
                     self.clear_expired_locks(owners, &start, &end).await;
-                    return Err(classify_tikv_error(
+                    let classified = classify_tikv_error(
                         error,
                         r#type.failure(),
                         &self.had_retryable_error,
-                    ));
+                    );
+                    self.record_read_error(&classified);
+                    return Err(classified);
                 }
             };
             let full = page.len() >= requested as usize;
@@ -1199,6 +1350,7 @@ impl TiKVTransaction {
                         if pending.load(Ordering::Relaxed) {
                             self.had_retryable_error.store(true, Ordering::Relaxed);
                         }
+                        self.record_read_error(&error);
                         return Err(error);
                     }
                     sleep(READ_LOCK_RESOLUTION_BACKOFF * attempt).await;
@@ -1272,11 +1424,13 @@ impl TiKVTransaction {
                 Err(error) => {
                     let owners = missing_lock_owners(&error);
                     self.clear_expired_locks(owners, &start, &end).await;
-                    return Err(classify_tikv_error(
+                    let classified = classify_tikv_error(
                         error,
                         r#type.failure(),
                         &self.had_retryable_error,
-                    ));
+                    );
+                    self.record_read_error(&classified);
+                    return Err(classified);
                 }
             };
             let full = page.len() >= requested as usize;
@@ -1353,6 +1507,7 @@ impl TiKVTransaction {
                         if pending.load(Ordering::Relaxed) {
                             self.had_retryable_error.store(true, Ordering::Relaxed);
                         }
+                        self.record_read_error(&error);
                         return Err(error);
                     }
                     sleep(READ_LOCK_RESOLUTION_BACKOFF * attempt).await;
@@ -1408,6 +1563,7 @@ impl TitoTransaction for TiKVTransaction {
                         if pending.load(Ordering::Relaxed) {
                             self.had_retryable_error.store(true, Ordering::Relaxed);
                         }
+                        self.record_read_error(&error);
                         return Err(error);
                     }
                     sleep(READ_LOCK_RESOLUTION_BACKOFF * attempt).await;
@@ -1518,13 +1674,26 @@ impl TitoTransaction for TiKVTransaction {
 
     async fn commit(self) -> Result<(), TitoError> {
         let mut transaction = self.inner.lock().await;
+        let read_error = self
+            .read_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(read_error) = read_error {
+            if transaction.rollback().await.is_ok() {
+                self.rolled_back.store(true, Ordering::Release);
+            }
+            return Err(read_error);
+        }
         let refused = self
             .refused
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         if let Some(refused) = refused {
-            let _ = transaction.rollback().await;
+            if transaction.rollback().await.is_ok() {
+                self.rolled_back.store(true, Ordering::Release);
+            }
             return Err(refused);
         }
         let keys: Vec<Vec<u8>> = guard_keys(
@@ -1536,40 +1705,82 @@ impl TitoTransaction for TiKVTransaction {
         .map(String::into_bytes)
         .collect();
         for key in &keys {
-            transaction.delete(key.clone()).await.map_err(|e| {
-                classify_tikv_error(e, "Guard delete failed", &self.had_retryable_error)
-            })?;
+            if let Err(error) = transaction.delete(key.clone()).await {
+                if transaction.rollback().await.is_ok() {
+                    self.rolled_back.store(true, Ordering::Release);
+                }
+                return Err(classify_tikv_error(
+                    error,
+                    "Guard delete failed",
+                    &self.had_retryable_error,
+                ));
+            }
         }
+        let mut mutated_keys = self
+            .written
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        mutated_keys.extend(keys.iter().cloned());
         self.commit_started.store(true, Ordering::Release);
         match transaction.commit().await {
             Ok(_) => Ok(()),
             Err(error) => {
-                if let Some(taken) = already_exist_key(&error).and_then(|key| self.taken(&key)) {
-                    return Err(taken);
+                if proves_not_committed(&error) {
+                    if let Some(taken) =
+                        already_exist_key(&error).and_then(|key| self.taken(&key))
+                    {
+                        return Err(taken);
+                    }
+                    let owners = missing_lock_owners(&error);
+                    if let Some((first, end)) = self.written_span(&keys) {
+                        self.clear_expired_locks(owners, &first, &end).await;
+                    }
+                    return Err(classify_tikv_error(
+                        error,
+                        "Transaction commit failed",
+                        &self.had_retryable_error,
+                    ));
                 }
-                if contains_grpc_error(&error) {
+                if let Err(settle_error) = self.settle_own_locks(&mutated_keys).await {
                     return Err(TitoError::CommitOutcomeUnknown(format!(
-                        "Transaction commit failed: {}",
-                        error
+                        "Transaction commit failed ({error}); lock settlement failed: {settle_error}"
                     )));
                 }
-                let owners = missing_lock_owners(&error);
-                if let Some((first, end)) = self.written_span(&keys) {
-                    self.clear_expired_locks(owners, &first, &end).await;
+                match transaction.commit().await {
+                    Ok(_) => Ok(()),
+                    Err(recommit_error) => {
+                        if let Some(taken) =
+                            already_exist_key(&recommit_error).and_then(|key| self.taken(&key))
+                        {
+                            return Err(taken);
+                        }
+                        if proves_rolled_back_on_recommit(&recommit_error) {
+                            self.had_retryable_error.store(true, Ordering::Relaxed);
+                            return Err(TitoError::Retryable(format!(
+                                "Transaction rolled back during commit recovery: {recommit_error}"
+                            )));
+                        }
+                        Err(TitoError::CommitOutcomeUnknown(format!(
+                            "Transaction commit failed: {recommit_error}"
+                        )))
+                    }
                 }
-                Err(classify_tikv_error(
-                    error,
-                    "Transaction commit failed",
-                    &self.had_retryable_error,
-                ))
             }
         }
     }
 
     async fn rollback(self) -> Result<(), TitoError> {
-        self.inner.lock().await.rollback().await.map_err(|e| {
+        if self.rolled_back.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let result = self.inner.lock().await.rollback().await.map_err(|e| {
             classify_tikv_error(e, "Transaction rollback failed", &self.had_retryable_error)
-        })
+        });
+        if result.is_ok() {
+            self.rolled_back.store(true, Ordering::Release);
+        }
+        result
     }
 }
 
@@ -1577,6 +1788,13 @@ pub struct TiKV;
 
 impl TiKV {
     pub async fn connect<S: AsRef<str>>(endpoints: Vec<S>) -> Result<TiKVBackend, TitoError> {
+        Self::connect_with_config(endpoints, TiKVConfig::default()).await
+    }
+
+    pub async fn connect_with_config<S: AsRef<str>>(
+        endpoints: Vec<S>,
+        config: TiKVConfig,
+    ) -> Result<TiKVBackend, TitoError> {
         let endpoint_strings: Vec<String> =
             endpoints.iter().map(|s| s.as_ref().to_string()).collect();
         let client_config = tikv_client::Config::default()
@@ -1590,6 +1808,7 @@ impl TiKV {
         Ok(TiKVBackend {
             client: Arc::new(client),
             active_transactions: Arc::new(Mutex::new(HashMap::new())),
+            config,
         })
     }
 }

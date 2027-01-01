@@ -2338,3 +2338,408 @@ async fn per_table_shared_fence_keys_uses_eight_by_default_and_sixty_four_when_o
     assert!(shared_number_with(&shop_gone[0], 8) < 8);
     assert!(shared_number_with(&hot_gone[0], 64) < 64);
 }
+
+#[tokio::test]
+async fn commit_response_loss_settles_locks_across_two_regions_and_reports_unknown_while_busy() {
+    use super::fault_proxy::{
+        ensure_split_between, region_id_for_key, TiKVFaultAction, TiKVFaultProxyCluster,
+    };
+    use crate::backend::tikv::TiKV;
+    use crate::TiKVConfig;
+
+    let real_pd_uri = std::env::var("TITO_NATIVE_PD_URI").expect("TITO_NATIVE_PD_URI");
+    ensure_split_between(&real_pd_uri, b"index:", b"table:").await;
+
+    let proxy = TiKVFaultProxyCluster::start(&real_pd_uri).await;
+    let engine = TiKV::connect_with_config(
+        vec![proxy.pd_endpoint.clone()],
+        TiKVConfig::default()
+            .with_max_transaction_retries(2)
+            .with_initial_retry_delay(Duration::from_millis(5)),
+    )
+    .await
+    .unwrap();
+    let direct_engine = native_engine().await;
+    let shops = engine.clone().model::<Shop>();
+    let direct_shops = direct_engine.clone().model::<Shop>();
+    let scope = fresh_scope();
+
+    // Warm up PD + TiKV HTTP/2 channels so SETTINGS(HEADER_TABLE_SIZE=0) is active before faults.
+    let warmup_id = Uuid::new_v4().to_string();
+    engine
+        .transaction(|tx| {
+            let shops = shops.clone();
+            let warmup_id = warmup_id.clone();
+            async move { tx.get(shops.key(&warmup_id).as_bytes()).await }
+        })
+        .await
+        .unwrap();
+
+    // Case 1: Primary/index and row live in two distinct regions; KvCommit response is lost after
+    // TiKV commits, and the subsequent KvScanLock receives a busy error -> CommitOutcomeUnknown,
+    // no rollback, row + index exist once.
+    let s1 = shop(&scope, "LostCommitBusy");
+    assert_ne!(
+        region_id_for_key(&real_pd_uri, scope_entry(&scope, &s1.id).as_bytes()).await,
+        region_id_for_key(&real_pd_uri, direct_shops.key(&s1.id).as_bytes()).await,
+        "index and row keys must be in two different TiKV regions"
+    );
+
+    proxy.controller.take_observed_paths();
+    for _ in 0..11 {
+        proxy.controller.push_once(
+            "/tikvpb.Tikv/KvCommit",
+            TiKVFaultAction::LoseResponseAfterUpstream,
+        );
+    }
+    proxy.controller.push_persistent(
+        "/tikvpb.Tikv/KvScanLock",
+        TiKVFaultAction::ReturnGrpcUnavailable("simulated busy during settle".to_string()),
+    );
+
+    let attempts = AtomicUsize::new(0);
+    let err = engine
+        .transaction(|tx| {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            let shops = shops.clone();
+            let s1 = s1.clone();
+            async move { shops.create(&s1, &tx).await }
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        err.is_commit_outcome_unknown(),
+        "expected CommitOutcomeUnknown, got {err:?}"
+    );
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+    let observed = proxy.controller.take_observed_paths();
+    let commit_pos = observed
+        .iter()
+        .position(|p| p == "/tikvpb.Tikv/KvCommit")
+        .expect("saw KvCommit");
+    let scan_lock_pos = observed
+        .iter()
+        .position(|p| p == "/tikvpb.Tikv/KvScanLock")
+        .expect("saw KvScanLock after commit loss");
+    assert!(commit_pos < scan_lock_pos);
+    assert!(
+        !observed.iter().any(|p| p == "/tikvpb.Tikv/KvBatchRollback"),
+        "must not blindly batch-rollback on unknown commit response: {observed:?}"
+    );
+    proxy.controller.clear_rules();
+
+    assert_eq!(
+        stored_value(&direct_engine, &direct_shops.key(&s1.id)).await,
+        Some(as_json(&s1))
+    );
+    assert_eq!(
+        stored_value(&direct_engine, &scope_entry(&scope, &s1.id)).await,
+        Some(as_json(&s1))
+    );
+    assert_eq!(
+        stored_value(&direct_engine, &name_entry(&scope, &s1.id)).await,
+        Some(json!([s1.id, {"id": s1.id, "name": "LostCommitBusy"}]))
+    );
+
+    // Case 2: Lost KvCommit response followed by healthy settle + recommit under same start_ts.
+    let s2 = shop(&scope, "LostCommitRecovered");
+    proxy.controller.take_observed_paths();
+    for _ in 0..11 {
+        proxy.controller.push_once(
+            "/tikvpb.Tikv/KvCommit",
+            TiKVFaultAction::LoseResponseAfterUpstream,
+        );
+    }
+    let attempts2 = AtomicUsize::new(0);
+    engine
+        .transaction(|tx| {
+            attempts2.fetch_add(1, Ordering::SeqCst);
+            let shops = shops.clone();
+            let s2 = s2.clone();
+            async move { shops.create(&s2, &tx).await }
+        })
+        .await
+        .expect("re-sending commit after settling own locks recovers committed txn");
+    assert_eq!(attempts2.load(Ordering::SeqCst), 1);
+    let observed2 = proxy.controller.take_observed_paths();
+    assert!(
+        observed2
+            .iter()
+            .filter(|p| p.as_str() == "/tikvpb.Tikv/KvCommit")
+            .count()
+            >= 12,
+        "expected exhausted KvCommit attempts + re-sent KvCommit under same start_ts: {observed2:?}"
+    );
+    assert!(observed2.iter().any(|p| p == "/tikvpb.Tikv/KvScanLock"));
+    assert_eq!(
+        stored_value(&direct_engine, &direct_shops.key(&s2.id)).await,
+        Some(as_json(&s2))
+    );
+    assert_eq!(
+        stored_value(&direct_engine, &scope_entry(&scope, &s2.id)).await,
+        Some(as_json(&s2))
+    );
+
+    // Case 3: Commit error where primary was NOT committed -> settle rolls back locks, re-sent commit
+    // proves rolled back -> Retryable -> transaction handler retries and commits cleanly.
+    let s3 = shop(&scope, "LostCommitRolledBack");
+    proxy.controller.take_observed_paths();
+    for _ in 0..11 {
+        proxy.controller.push_once(
+            "/tikvpb.Tikv/KvCommit",
+            TiKVFaultAction::FailBeforeUpstreamGrpcUnavailable("lost before commit".to_string()),
+        );
+    }
+    let attempts3 = AtomicUsize::new(0);
+    engine
+        .transaction(|tx| {
+            attempts3.fetch_add(1, Ordering::SeqCst);
+            let shops = shops.clone();
+            let s3 = s3.clone();
+            async move { shops.create(&s3, &tx).await }
+        })
+        .await
+        .expect("rolled-back commit loss must retry cleanly");
+    assert_eq!(attempts3.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        stored_value(&direct_engine, &direct_shops.key(&s3.id)).await,
+        Some(as_json(&s3))
+    );
+    assert_eq!(
+        stored_value(&direct_engine, &scope_entry(&scope, &s3.id)).await,
+        Some(as_json(&s3))
+    );
+}
+
+#[tokio::test]
+async fn failed_read_prevents_commit_even_when_handler_returns_ok_and_retries_only_when_retryable() {
+    use super::fault_proxy::{TiKVFaultAction, TiKVFaultProxyCluster};
+    use crate::backend::tikv::TiKV;
+    use crate::TiKVConfig;
+
+    let real_pd_uri = std::env::var("TITO_NATIVE_PD_URI").expect("TITO_NATIVE_PD_URI");
+    let proxy = TiKVFaultProxyCluster::start(&real_pd_uri).await;
+    let engine = TiKV::connect_with_config(
+        vec![proxy.pd_endpoint.clone()],
+        TiKVConfig::default()
+            .with_max_transaction_retries(1)
+            .with_initial_retry_delay(Duration::from_millis(5)),
+    )
+    .await
+    .unwrap();
+    let direct_engine = native_engine().await;
+    let shops = engine.clone().model::<Shop>();
+    let direct_shops = direct_engine.clone().model::<Shop>();
+    let scope = fresh_scope();
+
+    let r1 = shop(&scope, "ExistingOne");
+    let r2 = shop(&scope, "ExistingTwo");
+    direct_engine
+        .transaction(|tx| {
+            let direct_shops = direct_shops.clone();
+            let r1 = r1.clone();
+            let r2 = r2.clone();
+            async move {
+                direct_shops.create(&r1, &tx).await?;
+                direct_shops.create(&r2, &tx).await
+            }
+        })
+        .await
+        .unwrap();
+
+    // Warm up channels before arming fault rules.
+    engine
+        .transaction(|tx| {
+            let shops = shops.clone();
+            let r1_id = r1.id.clone();
+            async move { tx.batch_get(shops.read(&r1_id, Guard::None)).await }
+        })
+        .await
+        .unwrap();
+
+    // Subcase A: 2nd read fails (retryable) on every attempt, handler swallows error and returns Ok.
+    // Must NEVER commit, retries once (max_transaction_retries=1), returns Retryable, nothing saved.
+    let cand_a = shop(&scope, "CandA");
+    proxy.controller.push_persistent(
+        "/tikvpb.Tikv/KvBatchGet",
+        TiKVFaultAction::ReturnRetryableKeyError("simulated retryable read error".to_string()),
+    );
+    let attempts_a = AtomicUsize::new(0);
+    let err_a = engine
+        .transaction(|tx| {
+            attempts_a.fetch_add(1, Ordering::SeqCst);
+            let shops = shops.clone();
+            let cand_a = cand_a.clone();
+            let r1_key = shops.key(&r1.id);
+            let r2_id = r2.id.clone();
+            async move {
+                shops.create(&cand_a, &tx).await?;
+                let first = tx.get(r1_key.as_bytes()).await?;
+                assert!(first.is_some());
+                // 2nd read fails, handler ignores error and returns Ok.
+                let _ = tx.batch_get(shops.read(&r2_id, Guard::None)).await;
+                Ok::<_, TitoError>(())
+            }
+        })
+        .await
+        .unwrap_err();
+    assert!(err_a.is_retryable(), "expected Retryable, got {err_a:?}");
+    assert_eq!(attempts_a.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        stored_value(&direct_engine, &direct_shops.key(&cand_a.id)).await,
+        None
+    );
+    proxy.controller.clear_rules();
+
+    // Subcase B: 2nd read fails once (exhausting internal lock-resolution retries on attempt 1)
+    // while handler returns Ok -> attempt 1 does not commit, retries and commits on attempt 2.
+    let cand_b = shop(&scope, "CandB");
+    for _ in 0..8 {
+        proxy.controller.push_once(
+            "/tikvpb.Tikv/KvBatchGet",
+            TiKVFaultAction::ReturnRetryableKeyError("transient read error".to_string()),
+        );
+    }
+    let attempts_b = AtomicUsize::new(0);
+    engine
+        .transaction(|tx| {
+            attempts_b.fetch_add(1, Ordering::SeqCst);
+            let shops = shops.clone();
+            let cand_b = cand_b.clone();
+            let r1_key = shops.key(&r1.id);
+            let r2_id = r2.id.clone();
+            async move {
+                shops.create(&cand_b, &tx).await?;
+                let _ = tx.get(r1_key.as_bytes()).await?;
+                let _ = tx.batch_get(shops.read(&r2_id, Guard::None)).await;
+                Ok::<_, TitoError>(())
+            }
+        })
+        .await
+        .expect("transient retryable read error retries when handler returns Ok");
+    assert_eq!(attempts_b.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        stored_value(&direct_engine, &direct_shops.key(&cand_b.id)).await,
+        Some(as_json(&cand_b))
+    );
+
+    // Subcase C: 2nd read fails with non-retryable error while handler returns Ok -> no retry,
+    // propagates error, nothing saved.
+    let cand_c = shop(&scope, "CandC");
+    proxy.controller.push_once(
+        "/tikvpb.Tikv/KvBatchGet",
+        TiKVFaultAction::ReturnAbortKeyError("fatal read error".to_string()),
+    );
+    let attempts_c = AtomicUsize::new(0);
+    let err_c = engine
+        .transaction(|tx| {
+            attempts_c.fetch_add(1, Ordering::SeqCst);
+            let shops = shops.clone();
+            let cand_c = cand_c.clone();
+            let r1_key = shops.key(&r1.id);
+            let r2_id = r2.id.clone();
+            async move {
+                shops.create(&cand_c, &tx).await?;
+                let _ = tx.get(r1_key.as_bytes()).await?;
+                let _ = tx.batch_get(shops.read(&r2_id, Guard::None)).await;
+                Ok::<_, TitoError>(())
+            }
+        })
+        .await
+        .unwrap_err();
+    assert!(!err_c.is_retryable());
+    assert!(matches!(err_c, TitoError::TransactionFailed(_)));
+    assert_eq!(attempts_c.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        stored_value(&direct_engine, &direct_shops.key(&cand_c.id)).await,
+        None
+    );
+
+    // Subcase D: Failed read followed by refused create (`RecordExists` queued as `refused`) while
+    // handler returns Ok -> commit is refused with the failed read first and nothing is saved.
+    let cand_d = shop(&scope, "CandD");
+    proxy.controller.push_once(
+        "/tikvpb.Tikv/KvBatchGet",
+        TiKVFaultAction::ReturnAbortKeyError("read error before refused create".to_string()),
+    );
+    let attempts_d = AtomicUsize::new(0);
+    let err_d = engine
+        .transaction(|tx| {
+            attempts_d.fetch_add(1, Ordering::SeqCst);
+            let shops = shops.clone();
+            let cand_d = cand_d.clone();
+            let dup = Shop {
+                name: "Duplicate".to_string(),
+                ..r1.clone()
+            };
+            let r2_id = r2.id.clone();
+            async move {
+                shops.create(&cand_d, &tx).await?;
+                let _ = tx.batch_get(shops.read(&r2_id, Guard::None)).await;
+                let _ = shops.create(&dup, &tx).await;
+                Ok::<_, TitoError>(())
+            }
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err_d, TitoError::TransactionFailed(_)));
+    assert_eq!(attempts_d.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        stored_value(&direct_engine, &direct_shops.key(&cand_d.id)).await,
+        None
+    );
+}
+
+#[tokio::test]
+async fn tikv_config_controls_transaction_retries_and_initial_backoff() {
+    use super::fault_proxy::{TiKVFaultAction, TiKVFaultProxyCluster};
+    use crate::backend::tikv::TiKV;
+    use crate::TiKVConfig;
+
+    let real_pd_uri = std::env::var("TITO_NATIVE_PD_URI").expect("TITO_NATIVE_PD_URI");
+    let proxy = TiKVFaultProxyCluster::start(&real_pd_uri).await;
+    let config = TiKVConfig::default()
+        .with_max_transaction_retries(2)
+        .with_initial_retry_delay(Duration::from_millis(5));
+    let engine = TiKV::connect_with_config(vec![proxy.pd_endpoint.clone()], config.clone())
+        .await
+        .unwrap();
+    assert_eq!(engine.config(), &config);
+
+    let engine = engine.with_retry_config(2, Duration::from_millis(5));
+    let shops = engine.clone().model::<Shop>();
+    let missing = Uuid::new_v4().to_string();
+    engine
+        .transaction(|tx| {
+            let shops = shops.clone();
+            let missing = missing.clone();
+            async move { tx.batch_get(shops.read_many(vec![missing], Guard::None)).await }
+        })
+        .await
+        .unwrap();
+
+    proxy.controller.push_persistent(
+        "/tikvpb.Tikv/KvPrewrite",
+        TiKVFaultAction::ReturnRetryableKeyError("keep retrying".to_string()),
+    );
+    let candidate = shop(&fresh_scope(), "ConfigRetryShop");
+    let started = tokio::time::Instant::now();
+    let attempts = AtomicUsize::new(0);
+    let err = engine
+        .transaction(|tx| {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            let shops = shops.clone();
+            let candidate = candidate.clone();
+            async move { shops.create(&candidate, &tx).await }
+        })
+        .await
+        .unwrap_err();
+    assert!(err.is_retryable());
+    assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "2 retries with 5ms initial backoff should finish quickly, took {:?}",
+        started.elapsed()
+    );
+}

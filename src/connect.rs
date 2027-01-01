@@ -1,1 +1,1 @@
-pub use crate::backend::TiKV;
+pub use crate::backend::{TiKV, TiKVConfig};
